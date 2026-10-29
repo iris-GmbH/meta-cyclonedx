@@ -396,6 +396,65 @@ timestamps when using CycloneDX 1.6 or 1.7. To generate minimal VEX documents wi
 CYCLONEDX_ADD_VULN_TIMESTAMPS = "1"
 ```
 
+### Kernel CVE Filtering
+
+This option compares the affected C source files named in a kernel CVE record
+with the source-file list extracted from the kernel and modules' DWARF debug
+information. When the CVE matches your kernel version and none of its affected
+files appear in that list, it adds a VEX assessment of `not_affected` with the
+justification `code_not_present`.
+
+This can reduce Dependency-Track findings for code excluded by your kernel
+configuration. The SBOM remains unchanged, and explicit `CVE_STATUS` decisions
+take precedence.
+
+```sh
+CYCLONEDX_VEX_ADD_KERNEL_CVE = "1"  # Default: "0"
+```
+
+> [!CAUTION]
+> A file missing from the DWARF source list is treated as evidence that its code
+> was not built. The check does not determine whether a vulnerability can be
+> exploited. If a CVE record omits an affected file, or debug information omits a
+> compiled file, vulnerable code can still be present despite a `not_affected`
+> result. **Leave it disabled if that risk is unacceptable.**
+
+It applies only to `virtual/kernel` and follows the latest revision of the
+CVE database by default (`AUTOREV`).
+
+Compiler headers are looked up in the recipe's build dependencies. If a header
+cannot be found or matched to a single file, or a C source file is outside the
+kernel source and build directories, the filter leaves CVE assessments unchanged.
+
+**Kernel configuration:**
+
+- Kernel debug information enabled (`CONFIG_DEBUG_INFO=y`, e.g. select DWARF4).
+- Split debug information disabled (`CONFIG_DEBUG_INFO_SPLIT=n`).
+
+**Yocto build settings:**
+
+Enable source-aware debug packaging and retain build files in the kernel `.bbappend`:
+
+```bitbake
+INHIBIT_PACKAGE_DEBUG_SPLIT = "0"
+PACKAGE_DEBUG_SPLIT_STYLE = "debug-with-srcpkg"
+```
+
+Missing prerequisites produce a warning and skip automatic exclusions.
+
+**Pin the CVE database for reproducible assessments:**
+
+To use a fixed database revision, set a full
+[CVEProject/cvelistV5](https://github.com/CVEProject/cvelistV5) commit SHA in your
+distro configuration or `local.conf`:
+
+```bitbake
+CYCLONEDX_KERNEL_CVE_DB_SRCREV = "<full commit SHA>"
+```
+
+When pinned, update this value to receive new CVEs and metadata corrections.
+Database updates refresh the assessments without recompiling the kernel.
+
 ### Component Licenses
 
 By default, component licenses are included in the SBOM.
