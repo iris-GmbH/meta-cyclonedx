@@ -203,23 +203,18 @@ python () {
 }
 
 def configure_kernel_cve_filter(d):
-    if d.getVar('CYCLONEDX_VEX_ADD_KERNEL_CVE') != '1':
+    if not cyclonedx_kernel_cve_enabled(d):
         return
-    if not cyclonedx_is_kernel(d):
+    if not bb.data.inherits_class('image', d):
         return
+    filter_path = '${CYCLONEDX_LAYERDIR}/lib/meta_cyclonedx_kernel.py'
     script = os.path.join(d.getVar('COREBASE'), 'scripts', 'contrib',
                           'improve_kernel_cve_report.py')
     if not os.path.isfile(script):
         bb.fatal('CYCLONEDX_VEX_ADD_KERNEL_CVE requires an OE-Core revision '
                  'containing scripts/contrib/improve_kernel_cve_report.py')
-    d.appendVarFlag('do_populate_cyclonedx', 'file-checksums',
-                   ' %s:True %s/lib/meta_cyclonedx_kernel.py:True' %
-                   (script, d.getVar('CYCLONEDX_LAYERDIR')))
-    # Reuse OE-Core's unpacked CVE List, also consumed by sbom-cve-check.
-    # Keep the dependency on assessment only: DEPENDS would invalidate kernel
-    # compilation on database updates. The upstream recipe has no sysroot task.
-    d.appendVarFlag('do_populate_cyclonedx', 'depends',
-                   ' sbom-cve-check-update-cvelist-native:do_patch')
+    d.appendVarFlag('do_cyclonedx_sbom_cve_check', 'file-checksums',
+                    ' %s:True %s:True' % (script, filter_path))
 
 def cyclonedx_is_kernel(d):
     # PROVIDES works even when there is no explicit preferred provider. BitBake
@@ -264,50 +259,39 @@ def kernel_cve_filter_prerequisite_error(d):
         return 'disable CONFIG_DEBUG_INFO_SPLIT; separate .dwo files are not supported by this filter'
     return None
 
-def add_kernel_cve_exclusions(d, version, packages, cves, explicit_ids):
+def load_kernel_cve_module(name, path):
     import importlib.util
 
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+def collect_kernel_cve_facts(d, version, protected_ids):
     problem = kernel_cve_filter_prerequisite_error(d)
     if problem:
         bb.warn('CYCLONEDX_VEX_ADD_KERNEL_CVE: %s; leaving CVE assessments unchanged' % problem)
         return
 
-    def load(name, path):
-        spec = importlib.util.spec_from_file_location(name, path)
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        return module
-
-    kernel_filter = load('meta_cyclonedx_kernel', os.path.join(
-        d.getVar('CYCLONEDX_LAYERDIR'), 'lib', 'meta_cyclonedx_kernel.py'))
-    try:
-        matcher = load('improve_kernel_cve_report', os.path.join(
-            d.getVar('COREBASE'), 'scripts', 'contrib', 'improve_kernel_cve_report.py'))
-    except ImportError as error:
-        bb.fatal('CYCLONEDX_VEX_ADD_KERNEL_CVE: cannot load OE-Core kernel matcher (%s); '
-                 'ensure its dependencies, including Python packaging, are installed' % error)
-    datadir = d.getVar('CYCLONEDX_KERNEL_CVE_DB_DIR')
-    if not os.path.isdir(datadir):
-        bb.fatal('CYCLONEDX_VEX_ADD_KERNEL_CVE: missing CVE database: %s' % datadir)
     try:
         compiled_sources = get_kernel_compiled_sources(d)
-        mapper = kernel_filter.SourcePaths(
-            [d.getVar('S'), d.getVar('B')], d.getVar('BP'),
-            d.getVar('KERNEL_SRC_PATH'), d.getVar('DEBUG_PREFIX_MAP') or '',
-            external_header_roots=[d.getVar('RECIPE_SYSROOT'),
-                                   d.getVar('RECIPE_SYSROOT_NATIVE')])
     except (OSError, ValueError) as error:
         bb.warn('CYCLONEDX_VEX_ADD_KERNEL_CVE: %s; leaving CVE assessments unchanged' % error)
         return
-    exclusions = kernel_filter.find_exclusions(
-        datadir, compiled_sources, mapper, version, matcher,
-        explicit_ids | {cve['id'] for cve in cves}, log=_cyclonedx_log)
-    renderer = _cyclonedx_renderer(d)
-    refs = list(dict.fromkeys(pkg['bom-ref'] for pkg in packages))
-    for cve_id, detail in exclusions.items():
-        cves.append(renderer.kernel_vex_statement(
-            cve_id, refs, d.getVar('CYCLONEDX_SBOM_SERIAL_PLACEHOLDER'), detail))
-    bb.note('cyclonedx-export: added %d not_affected kernel CVE entries' % len(exclusions))
+
+    return {
+        "version": version,
+        "compiled_sources": sorted(compiled_sources),
+        "protected_ids": sorted(protected_ids),
+        "source_paths": {
+            "roots": [d.getVar('S'), d.getVar('B')],
+            "source_package_prefix": d.getVar('BP'),
+            "kernel_src_path": d.getVar('KERNEL_SRC_PATH'),
+            "debug_prefix_map": d.getVar('DEBUG_PREFIX_MAP') or '',
+            "external_header_roots": [d.getVar('RECIPE_SYSROOT'),
+                                      d.getVar('RECIPE_SYSROOT_NATIVE')],
+        },
+    }
 
 python do_populate_cyclonedx() {
     """
@@ -466,16 +450,17 @@ python do_populate_cyclonedx() {
     if extra_roots:
         pn_list["extra_roots"] = extra_roots
 
-    # Add "not_affected" VEX entries for kernel CVEs whose affected files were
-    # never compiled, based on the sources actually compiled for this kernel
-    # (only applies to whichever recipe provides virtual/kernel).
+    # Record the sources compiled into the kernel (only for whichever recipe
+    # provides virtual/kernel) for the image-level kernel CVE filtering.
     if (d.getVar('CYCLONEDX_VEX_ADD_KERNEL_CVE') == '1'
-            and cyclonedx_is_kernel(d) and pn_list['pkgs']):
+            and pn == d.getVar('PREFERRED_PROVIDER_virtual/kernel') and pn_list['pkgs']):
         # Protect even Unpatched decisions, which need not produce a statement.
         explicit_ids = {renderer.normalize_cve_id(cve_id) for cve_id in patched_cves}
         explicit_ids.update(renderer.normalize_cve_id(cve_id)
                             for cve_id in (d.getVarFlags('CVE_STATUS') or {}))
-        add_kernel_cve_exclusions(d, version, pn_list['pkgs'], cves, explicit_ids)
+        facts = collect_kernel_cve_facts(d, version, explicit_ids | {cve['id'] for cve in cves})
+        if facts:
+            pn_list["kernel_cve"] = facts
 
 
     # write partial sbom to the recipes work folder
@@ -1487,8 +1472,15 @@ python () {
         complete_after = "do_deploy_cyclonedx"
         if cyclonedx_checked_vex_enabled(d):
             complete_after = "do_cyclonedx_sbom_cve_check"
-            bb.build.addtask("do_cyclonedx_sbom_cve_check", "do_build", "do_sbom_cve_check do_deploy_cyclonedx", d)
-        elif d.getVar("CYCLONEDX_INCLUDE_UNPATCHED_VULNS") == "1":
+            after = "do_deploy_cyclonedx"
+            if bb.data.inherits_class("sbom-cve-check", d):
+                after += " do_sbom_cve_check"
+            bb.build.addtask("do_cyclonedx_sbom_cve_check", "do_build", after, d)
+            if cyclonedx_kernel_cve_enabled(d):
+                d.appendVarFlag("do_cyclonedx_sbom_cve_check", "depends",
+                                " sbom-cve-check-update-cvelist-native:do_patch")
+        if (d.getVar("CYCLONEDX_INCLUDE_UNPATCHED_VULNS") == "1"
+                and not bb.data.inherits_class("sbom-cve-check", d)):
             bb.warn(f"meta-cyclonedx: CYCLONEDX_INCLUDE_UNPATCHED_VULNS needs the sbom-cve-check class for {d.getVar('PN')}")
         bb.build.addtask("do_cyclonedx_complete", "do_build", complete_after, d)
         pn = d.getVar("PN")
@@ -1497,27 +1489,83 @@ python () {
                 d.appendVarFlag("do_rootfs", "depends", f" {img}:do_cyclonedx_complete")
 }
 
+def cyclonedx_kernel_cve_enabled(d):
+    return (d.getVar("CYCLONEDX_VEX_ADD_KERNEL_CVE") == "1"
+            and bool(d.getVar("PREFERRED_PROVIDER_virtual/kernel")))
+
 def cyclonedx_checked_vex_enabled(d):
-    return bb.data.inherits_class("image", d) and bb.data.inherits_class("sbom-cve-check", d)
+    return bb.data.inherits_class("image", d) and (
+        bb.data.inherits_class("sbom-cve-check", d) or cyclonedx_kernel_cve_enabled(d))
+
+def cyclonedx_kernel_not_affected(d):
+    """
+    Match the compiled-sources list recorded by the kernel recipe against the
+    CVE database, returning {cve_id: detail} for CVEs whose affected files
+    were never compiled.
+    """
+    import os
+
+    kernel_pn = d.getVar("PREFERRED_PROVIDER_virtual/kernel")
+    pkgarchs = d.getVar("SSTATE_ARCHS").split()
+    pkgarchs.reverse()
+    for pkgarch in pkgarchs:
+        path = os.path.join(d.getVar("CYCLONEDX_PNDATA"), pkgarch, f"{kernel_pn}.json")
+        if os.path.exists(path):
+            break
+    else:
+        bb.debug(1, f"meta-cyclonedx: {kernel_pn} is not part of this image")
+        return {}
+    facts = read_json(path).get("kernel_cve")
+    if not facts:
+        bb.warn(f"meta-cyclonedx: {kernel_pn} recorded no compiled sources for kernel CVE filtering")
+        return {}
+
+    kernel_filter = load_kernel_cve_module('meta_cyclonedx_kernel', os.path.join(
+        d.getVar('CYCLONEDX_LAYERDIR'), 'lib', 'meta_cyclonedx_kernel.py'))
+    try:
+        matcher = load_kernel_cve_module('improve_kernel_cve_report', os.path.join(
+            d.getVar('COREBASE'), 'scripts', 'contrib', 'improve_kernel_cve_report.py'))
+    except ImportError as error:
+        bb.fatal('CYCLONEDX_VEX_ADD_KERNEL_CVE: cannot load OE-Core kernel matcher (%s); '
+                 'ensure its dependencies, including Python packaging, are installed' % error)
+    datadir = d.getVar('CYCLONEDX_KERNEL_CVE_DB_DIR')
+    if not os.path.isdir(datadir):
+        bb.fatal('CYCLONEDX_VEX_ADD_KERNEL_CVE: missing CVE database: %s' % datadir)
+    try:
+        mapper = kernel_filter.SourcePaths(**facts["source_paths"])
+    except ValueError as error:
+        bb.warn('CYCLONEDX_VEX_ADD_KERNEL_CVE: %s; leaving CVE assessments unchanged' % error)
+        return {}
+    return kernel_filter.find_exclusions(
+        datadir, facts["compiled_sources"], mapper, facts["version"], matcher,
+        facts["protected_ids"], log=_cyclonedx_log)
 
 
 python do_cyclonedx_sbom_cve_check() {
     imagedata_dir = os.path.join(d.getVar("CYCLONEDX_IMAGEDATA"), d.getVar("SSTATE_PKGARCH"), d.getVar("PN"))
     sbom = read_json(os.path.join(imagedata_dir, "bom.json"))
     vex = read_json(os.path.join(imagedata_dir, "vex.json"))
+    renderer = _cyclonedx_renderer(d)
 
-    # Restored from sstate, the report keeps the IMAGE_NAME of an older build
-    report_ext = d.getVarFlag("SBOM_CVE_CHECK_EXPORT_CVECHECK", "ext")
-    image_link_name = d.getVar("IMAGE_LINK_NAME") or d.getVar("IMAGE_NAME")
-    report = read_json(os.path.join(d.getVar("DEPLOY_DIR_IMAGE"), image_link_name + report_ext))
+    if cyclonedx_kernel_cve_enabled(d):
+        added = renderer.merge_kernel_cves(
+            sbom, vex, d.getVar("PREFERRED_PROVIDER_virtual/kernel"),
+            cyclonedx_kernel_not_affected(d), log=_cyclonedx_log)
+        bb.note(f"Added {added} not_affected kernel CVE statements to the CycloneDX VEX")
 
-    added = _cyclonedx_renderer(d).merge_sbom_cve_check(sbom, vex, report, {
-        "spec_version": d.getVar("CYCLONEDX_SPEC_VERSION"),
-        "add_vuln_timestamps": d.getVar("CYCLONEDX_ADD_VULN_TIMESTAMPS") == "1",
-        "include_unpatched_vulns": d.getVar("CYCLONEDX_INCLUDE_UNPATCHED_VULNS") == "1",
-        "unpatched_vulns_state": d.getVar("CYCLONEDX_UNPATCHED_VULNS_STATE"),
-    }, log=_cyclonedx_log)
-    bb.note(f"Added {added} sbom-cve-check statements to the CycloneDX VEX")
+    if bb.data.inherits_class("sbom-cve-check", d):
+        # Restored from sstate, the report keeps the IMAGE_NAME of an older build
+        report_ext = d.getVarFlag("SBOM_CVE_CHECK_EXPORT_CVECHECK", "ext")
+        image_link_name = d.getVar("IMAGE_LINK_NAME") or d.getVar("IMAGE_NAME")
+        report = read_json(os.path.join(d.getVar("DEPLOY_DIR_IMAGE"), image_link_name + report_ext))
+
+        added = renderer.merge_sbom_cve_check(sbom, vex, report, {
+            "spec_version": d.getVar("CYCLONEDX_SPEC_VERSION"),
+            "add_vuln_timestamps": d.getVar("CYCLONEDX_ADD_VULN_TIMESTAMPS") == "1",
+            "include_unpatched_vulns": d.getVar("CYCLONEDX_INCLUDE_UNPATCHED_VULNS") == "1",
+            "unpatched_vulns_state": d.getVar("CYCLONEDX_UNPATCHED_VULNS_STATE"),
+        }, log=_cyclonedx_log)
+        bb.note(f"Added {added} sbom-cve-check statements to the CycloneDX VEX")
 
     # The CVSS metrics are complete only in the SPDX3 report
     if "SBOM_CVE_CHECK_EXPORT_SPDX3" in d.getVar("SBOM_CVE_CHECK_EXPORT_VARS").split():
