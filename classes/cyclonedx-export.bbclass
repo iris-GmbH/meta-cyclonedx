@@ -1519,6 +1519,13 @@ python do_cyclonedx_sbom_cve_check() {
     }, log=_cyclonedx_log)
     bb.note(f"Added {added} sbom-cve-check statements to the CycloneDX VEX")
 
+    # The CVSS metrics are complete only in the SPDX3 report
+    if "SBOM_CVE_CHECK_EXPORT_SPDX3" in d.getVar("SBOM_CVE_CHECK_EXPORT_VARS").split():
+        spdx_ext = d.getVarFlag("SBOM_CVE_CHECK_EXPORT_SPDX3", "ext")
+        spdx_report = read_json(os.path.join(d.getVar("DEPLOY_DIR_IMAGE"), image_link_name + spdx_ext))
+        rated = _cyclonedx_renderer(d).add_sbom_cve_check_ratings(vex, spdx_report)
+        bb.note(f"Added CVSS ratings to {rated} CycloneDX VEX statements")
+
     deploy_dir = d.getVar("CYCLONEDX_SBOM_CVE_CHECK_DEPLOYDIR")
     export_vex = os.path.join(deploy_dir, d.getVar("CYCLONEDX_EXPORT_SBOM_CVE_CHECK_VEX"))
     bb.utils.mkdirhier(os.path.dirname(export_vex))
