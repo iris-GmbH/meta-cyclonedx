@@ -775,6 +775,12 @@ is covered by a behavioral test suite:
 python3 -m pytest tests/
 ```
 
+The renderer stays byte-identical across supported release branches
+([ADR-0014](docs/adr/0014-keep-the-renderer-identical-across-release-branches.md)).
+This includes the SPDX3 CVSS-ratings helper, which remains unused on
+Scarthgap: its adapter retains the legacy `cve-check` integration and does
+not add `sbom-cve-check` ratings.
+
 Maintainers can run the kas acceptance matrix with `pytest -m integration`;
 prerequisites and the deployed-artifact checks are described in
 [docs/testing.md](docs/testing.md).

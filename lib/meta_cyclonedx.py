@@ -774,6 +774,63 @@ def merge_sbom_cve_check(sbom, vex, report, config, log=None):
     return len(statements)
 
 
+_SPDX_CVSS_METHODS = {
+    "security_CvssV4VulnAssessmentRelationship": "CVSSv4",
+    "security_CvssV3VulnAssessmentRelationship": "CVSSv3",
+    "security_CvssV2VulnAssessmentRelationship": "CVSSv2",
+}
+_CVSS_METHOD_ORDER = ["CVSSv4", "CVSSv31", "CVSSv3", "CVSSv2"]
+
+
+def add_sbom_cve_check_ratings(vex, spdx_report):
+    """
+    Add every CVSS metric of an sbom-cve-check SPDX3 report as a rating to
+    the VEX statements of its CVE. Unlike the Yocto report, which keeps one
+    score per CVSS version and a single vector, the SPDX3 report has every
+    metric of every source with its vector. Statements without a metric in
+    the report keep their ratings. Returns the number of rated statements.
+    """
+    graph = spdx_report.get("@graph", [])
+    cve_ids = {}
+    for element in graph:
+        if element.get("type") == "security_Vulnerability":
+            for identifier in element.get("externalIdentifier", []):
+                if identifier.get("externalIdentifierType") == "cve":
+                    cve_ids[element["spdxId"]] = identifier["identifier"]
+
+    ratings = {}
+    for element in graph:
+        method = _SPDX_CVSS_METHODS.get(element.get("type"))
+        cve_id = cve_ids.get(element.get("from"))
+        if not method or not cve_id:
+            continue
+        vector = element.get("security_vectorString", "")
+        if vector.startswith("CVSS:3.1/"):
+            method = "CVSSv31"
+        rating = {}
+        if element.get("comment"):
+            # The assigner: an e-mail address or the UUID of a CNA
+            rating["source"] = {"name": element["comment"]}
+        rating["score"] = float(element["security_score"])
+        if element.get("security_severity"):
+            rating["severity"] = element["security_severity"]
+        rating["method"] = method
+        if vector:
+            rating["vector"] = vector
+        # The report repeats a metric for every package the CVE applies to
+        if rating not in ratings.setdefault(cve_id, []):
+            ratings[cve_id].append(rating)
+
+    rated = 0
+    for vuln in vex.get("vulnerabilities", []):
+        if vuln["id"] in ratings:
+            vuln["ratings"] = sorted(ratings[vuln["id"]], key=lambda r: (
+                _CVSS_METHOD_ORDER.index(r["method"]), r.get("source", {}).get("name", ""),
+                r.get("vector", ""), r["score"]))
+            rated += 1
+    return rated
+
+
 def _sbom_cve_check_analysis(issue, include_unpatched, unpatched_state):
     """
     Map one sbom-cve-check issue to a VEX analysis object, or None when the
