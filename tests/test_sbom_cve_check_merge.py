@@ -190,3 +190,69 @@ def test_package_without_sbom_component_produces_nothing():
 
     assert added == 0
     assert vex["vulnerabilities"] == []
+
+
+def spdx_report(metrics):
+    """SPDX3 report graph: one vulnerability per CVE, one element per metric."""
+    graph = []
+    for cve_id in sorted({m[0] for m in metrics}):
+        graph.append({"type": "security_Vulnerability", "spdxId": f"urn:vuln:{cve_id}",
+                      "externalIdentifier": [{"externalIdentifierType": "cve",
+                                              "identifier": cve_id}]})
+    for cve_id, version, score, vector, source, severity in metrics:
+        element = {"type": f"security_CvssV{version}VulnAssessmentRelationship",
+                   "from": f"urn:vuln:{cve_id}", "security_score": score,
+                   "security_vectorString": vector}
+        if source:
+            element["comment"] = source
+        if severity:
+            element["security_severity"] = severity
+        graph.append(element)
+    return {"@graph": graph}
+
+
+V2 = "AV:N/AC:L/Au:N/C:N/I:N/A:P"
+V30 = "CVSS:3.0/AV:N/AC:L/PR:N/UI:R/S:U/C:L/I:N/A:N"
+V31 = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H"
+V40 = "CVSS:4.0/AV:L/AC:L/AT:N/PR:L/UI:N/VC:N/VI:N/VA:L/SC:N/SI:N/SA:N"
+
+
+def test_ratings_list_every_metric_of_every_version_and_source():
+    vex = {"vulnerabilities": [{"id": "CVE-2024-9"}]}
+    rated = meta_cyclonedx.add_sbom_cve_check_ratings(vex, spdx_report([
+        ("CVE-2024-9", 2, "5.0", V2, "nvd@nist.gov", None),
+        ("CVE-2024-9", 3, "5.4", V30, "secalert@redhat.com", "medium"),
+        ("CVE-2024-9", 3, "7.5", V31, "nvd@nist.gov", "high"),
+        ("CVE-2024-9", 4, "4.8", V40, None, "medium"),
+    ]))
+
+    assert rated == 1
+    assert vex["vulnerabilities"][0]["ratings"] == [
+        {"score": 4.8, "severity": "medium", "method": "CVSSv4", "vector": V40},
+        {"source": {"name": "nvd@nist.gov"}, "score": 7.5, "severity": "high",
+         "method": "CVSSv31", "vector": V31},
+        {"source": {"name": "secalert@redhat.com"}, "score": 5.4, "severity": "medium",
+         "method": "CVSSv3", "vector": V30},
+        {"source": {"name": "nvd@nist.gov"}, "score": 5.0, "method": "CVSSv2", "vector": V2},
+    ]
+
+
+def test_ratings_repeated_per_package_are_listed_once_on_every_statement():
+    vex = {"vulnerabilities": [{"id": "CVE-2024-10", "analysis": {"detail": "a"}},
+                               {"id": "CVE-2024-10", "analysis": {"detail": "b"}}]}
+    metric = ("CVE-2024-10", 3, "7.5", V31, "nvd@nist.gov", "high")
+    rated = meta_cyclonedx.add_sbom_cve_check_ratings(vex, spdx_report([metric, metric]))
+
+    assert rated == 2
+    assert [len(v["ratings"]) for v in vex["vulnerabilities"]] == [1, 1]
+
+
+def test_statements_without_metric_keep_their_ratings():
+    kept = [{"score": 9.8, "method": "CVSSv31"}]
+    vex = {"vulnerabilities": [{"id": "CVE-2024-11", "ratings": kept},
+                               {"id": "CVE-2024-12"}]}
+    rated = meta_cyclonedx.add_sbom_cve_check_ratings(vex, spdx_report([]))
+
+    assert rated == 0
+    assert vex["vulnerabilities"] == [{"id": "CVE-2024-11", "ratings": kept},
+                                      {"id": "CVE-2024-12"}]
