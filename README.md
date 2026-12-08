@@ -469,6 +469,12 @@ The merged VEX is written after `do_sbom_cve_check` to
 `${IMAGE_LINK_NAME}` link, and `SBOM_CVE_CHECK_EXPORT_CVECHECK` must stay in
 `SBOM_CVE_CHECK_EXPORT_VARS` (the default).
 
+With `SBOM_CVE_CHECK_EXPORT_SPDX3` in `SBOM_CVE_CHECK_EXPORT_VARS` (the
+default), every statement of a CVE also gets all CVSS metrics of the SPDX3
+report as `ratings`: each CVSS version and source (NVD and the CNAs) with its
+score, severity and vector. The Yocto report has only one score per CVSS
+version and one vector.
+
 ### Component Licenses
 
 By default, component licenses are included in the SBOM.
