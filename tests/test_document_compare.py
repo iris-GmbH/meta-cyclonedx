@@ -120,16 +120,18 @@ def test_identical_documents_have_no_first_difference():
     assert document_compare.first_difference(a, b) is None
 
 
-def test_layer_git_state_properties_are_dropped():
+def test_layer_git_state_properties_and_comment_are_normalized():
     # The layer-under-test entry's rev/is_modified properties record the
     # harness working tree at export time, not document content: a cold run
     # recorded under one commit must compare equal to a regenerated run
     # under another.
+    layer_comment = "Yocto metadata layer meta-cyclonedx"
     a = {
         "externalReferences": [
             {
-                "type": "build-system",
+                "type": "vcs",
                 "url": "https://example.invalid/repo",
+                "comment": layer_comment,
                 "properties": [
                     {"name": "yocto:layer:name", "value": "meta-cyclonedx"},
                     {"name": "yocto:layer:rev", "value": "a" * 40},
@@ -141,8 +143,9 @@ def test_layer_git_state_properties_are_dropped():
     b = {
         "externalReferences": [
             {
-                "type": "build-system",
+                "type": "vcs",
                 "url": "https://example.invalid/repo",
+                "comment": layer_comment + " with uncommitted changes",
                 "properties": [
                     {"name": "yocto:layer:name", "value": "meta-cyclonedx"},
                     {"name": "yocto:layer:rev", "value": "b" * 40},
@@ -155,6 +158,7 @@ def test_layer_git_state_properties_are_dropped():
     assert document_compare.canonicalize(a) == canonical_b
     # The stable parts survive: the reference is not emptied wholesale.
     assert canonical_b["externalReferences"][0]["url"] == "https://example.invalid/repo"
+    assert canonical_b["externalReferences"][0]["comment"] == layer_comment
     names = [
         p["name"] for p in canonical_b["externalReferences"][0]["properties"]
     ]
@@ -200,21 +204,24 @@ def test_layer_checkout_baked_into_the_url_compares_equal():
 
 def test_layer_references_without_properties_compare_equal():
     # 1.6 (and older) documents cannot carry properties on external
-    # references, so the class's constant comment is the layer marker;
-    # the release branches validate exactly that profile.
-    def ref(url):
+    # references, so the generated comment identifies the layer.
+    def ref(url, comment):
         return {
             "externalReferences": [
                 {
                     "type": "vcs",
                     "url": url,
-                    "comment": "Yocto metadata layer meta-cyclonedx",
+                    "comment": comment,
                 }
             ]
         }
 
-    clean = ref("git@example.invalid/repo.git@" + "a" * 40)
-    dirty = ref("git@example.invalid/repo.git@" + "b" * 40 + " -- modified")
+    layer_comment = "Yocto metadata layer meta-cyclonedx"
+    clean = ref("git@example.invalid/repo.git@" + "a" * 40, layer_comment)
+    dirty = ref(
+        "git@example.invalid/repo.git@" + "b" * 40,
+        layer_comment + " with uncommitted changes",
+    )
     assert document_compare.canonicalize(clean) == document_compare.canonicalize(dirty)
     assert (
         document_compare.canonicalize(dirty)["externalReferences"][0]["url"]
@@ -238,7 +245,11 @@ def test_package_vcs_urls_keep_their_rev():
             {
                 "name": "gitpkg",
                 "externalReferences": [
-                    {"type": "vcs", "url": "git://git.example/x.git@" + "c" * 40}
+                    {
+                        "type": "vcs",
+                        "url": "git://git.example/x.git@" + "c" * 40,
+                        "comment": "Package checkout with uncommitted changes",
+                    }
                 ],
             }
         ]
