@@ -142,7 +142,7 @@ def test_database_revision_refreshes_assessment_without_kernel_recompilation(ker
                    for task in tasks), after.record.output_tail
 
 
-def test_kernel_filter_documents_match_cyclonedx_schema(kernel_cve_runs, cyclonedx_17_validator):
+def test_kernel_filter_documents_match_cyclonedx_schema(kernel_cve_runs, cyclonedx_16_validator):
     for run in kernel_cve_runs.values():
-        cyclonedx_17_validator.validate(run.documents.sbom)
-        cyclonedx_17_validator.validate(run.documents.vex)
+        cyclonedx_16_validator.validate(run.documents.sbom)
+        cyclonedx_16_validator.validate(run.documents.vex)
