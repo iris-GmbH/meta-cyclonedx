@@ -40,6 +40,15 @@ CYCLONEDX_INCLUDE_UNPATCHED_VULNS ??= "0"
 # Can be empty to omit the state field.
 CYCLONEDX_UNPATCHED_VULNS_STATE ??= "in_triage"
 
+# Add "not_affected" VEX entries for kernel CVEs whose affected files were
+# never compiled (based on the actual compiled sources, read from
+# debugsources info produced by do_package).
+# Only applies to whichever recipe provides virtual/kernel.
+CYCLONEDX_VEX_ADD_KERNEL_CVE ??= "0"
+
+require conf/cyclonedx-kernel-cve.inc
+CYCLONEDX_KERNEL_CVE_DB_DIR ?= "${STAGING_DATADIR_NATIVE}/cyclonedx/cvelist"
+
 CYCLONEDX_RUNTIME_PACKAGES_ONLY ??= "1"
 
 # Name string for metadata.component in the CycloneDX SBOM.
@@ -192,6 +201,116 @@ python () {
     if error:
         bb.fatal(error)
 }
+
+python () {
+    configure_kernel_cve_filter(d)
+}
+
+def configure_kernel_cve_filter(d):
+    if d.getVar('CYCLONEDX_VEX_ADD_KERNEL_CVE') != '1':
+        return
+    if not cyclonedx_is_kernel(d):
+        return
+    script = os.path.join(d.getVar('COREBASE'), 'scripts', 'contrib',
+                          'improve_kernel_cve_report.py')
+    if not os.path.isfile(script):
+        bb.fatal('CYCLONEDX_VEX_ADD_KERNEL_CVE requires an OE-Core revision '
+                 'containing scripts/contrib/improve_kernel_cve_report.py')
+    d.appendVarFlag('do_populate_cyclonedx', 'file-checksums',
+                   ' %s:True %s/lib/meta_cyclonedx_kernel.py:True' %
+                   (script, d.getVar('CYCLONEDX_LAYERDIR')))
+    # A task dependency stages the native data for assessment only. Putting
+    # this in DEPENDS would invalidate kernel compilation on database updates.
+    d.appendVarFlag('do_populate_cyclonedx', 'depends',
+                   ' cyclonedx-cvelist-native:do_populate_sysroot')
+
+def cyclonedx_is_kernel(d):
+    # PROVIDES works even when there is no explicit preferred provider. BitBake
+    # chooses the provider in the task graph; module recipes do not provide it.
+    return 'virtual/kernel' in (d.getVar('PROVIDES') or '').split()
+
+def get_kernel_compiled_sources(d):
+    # Keep the OE API in one adapter for release backports. Inspect per-binary
+    # data before flattening: a module-only list must not exclude built-in code.
+    import oe.package
+    source_info = oe.package.read_debugsources_info(d) or {}
+    # eu-srcfiles emits NUL-separated names with a trailing separator. Some
+    # OE revisions retain its empty final entry; it is not a source filename.
+    source_info = {binary: [source for source in sources if source != '']
+                   for binary, sources in source_info.items()}
+    if not source_info:
+        return set()
+    if not any(os.path.basename(binary).startswith('vmlinux') and sources
+               for binary, sources in source_info.items()):
+        raise ValueError('no debug sources for packaged vmlinux; ensure unstripped '
+                         'vmlinux reaches do_package with DWARF debug information')
+    for binary, sources in source_info.items():
+        if binary.endswith('.ko') and not sources:
+            raise ValueError('no debug sources for module %s; check debug information '
+                             'and whether packaging skips signed modules' % binary)
+    return {source for sources in source_info.values() for source in sources}
+
+def kernel_cve_filter_prerequisite_error(d):
+    if d.getVar('INHIBIT_PACKAGE_DEBUG_SPLIT') == '1':
+        return 'set INHIBIT_PACKAGE_DEBUG_SPLIT to "0" for the kernel recipe'
+    if d.getVar('PACKAGE_DEBUG_SPLIT_STYLE') == 'debug-without-src':
+        return 'use a source-enabled PACKAGE_DEBUG_SPLIT_STYLE, such as debug-with-srcpkg'
+    config_path = os.path.join(d.getVar('B'), '.config')
+    try:
+        with open(config_path, encoding='utf-8') as config_file:
+            config = {line.strip() for line in config_file}
+    except OSError as error:
+        return 'cannot read kernel configuration %s; keep the kernel build tree available (%s)' % (config_path, error)
+    if 'CONFIG_DEBUG_INFO=y' not in config:
+        return 'enable CONFIG_DEBUG_INFO in the kernel (select a DWARF option under Debug information)'
+    if 'CONFIG_DEBUG_INFO_SPLIT=y' in config:
+        return 'disable CONFIG_DEBUG_INFO_SPLIT; separate .dwo files are not supported by this filter'
+    return None
+
+def add_kernel_cve_exclusions(d, version, packages, cves, explicit_ids):
+    import importlib.util
+
+    problem = kernel_cve_filter_prerequisite_error(d)
+    if problem:
+        bb.warn('CYCLONEDX_VEX_ADD_KERNEL_CVE: %s; leaving CVE assessments unchanged' % problem)
+        return
+
+    def load(name, path):
+        spec = importlib.util.spec_from_file_location(name, path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    kernel_filter = load('meta_cyclonedx_kernel', os.path.join(
+        d.getVar('CYCLONEDX_LAYERDIR'), 'lib', 'meta_cyclonedx_kernel.py'))
+    try:
+        matcher = load('improve_kernel_cve_report', os.path.join(
+            d.getVar('COREBASE'), 'scripts', 'contrib', 'improve_kernel_cve_report.py'))
+    except ImportError as error:
+        bb.fatal('CYCLONEDX_VEX_ADD_KERNEL_CVE: cannot load OE-Core kernel matcher (%s); '
+                 'ensure its dependencies, including Python packaging, are installed' % error)
+    datadir = d.getVar('CYCLONEDX_KERNEL_CVE_DB_DIR')
+    if not os.path.isdir(datadir):
+        bb.fatal('CYCLONEDX_VEX_ADD_KERNEL_CVE: missing CVE database: %s' % datadir)
+    try:
+        compiled_sources = get_kernel_compiled_sources(d)
+        mapper = kernel_filter.SourcePaths(
+            [d.getVar('S'), d.getVar('B')], d.getVar('BP'),
+            d.getVar('KERNEL_SRC_PATH'), d.getVar('DEBUG_PREFIX_MAP') or '',
+            external_header_roots=[d.getVar('RECIPE_SYSROOT'),
+                                   d.getVar('RECIPE_SYSROOT_NATIVE')])
+    except (OSError, ValueError) as error:
+        bb.warn('CYCLONEDX_VEX_ADD_KERNEL_CVE: %s; leaving CVE assessments unchanged' % error)
+        return
+    exclusions = kernel_filter.find_exclusions(
+        datadir, compiled_sources, mapper, version, matcher,
+        explicit_ids | {cve['id'] for cve in cves}, log=_cyclonedx_log)
+    renderer = _cyclonedx_renderer(d)
+    refs = list(dict.fromkeys(pkg['bom-ref'] for pkg in packages))
+    for cve_id, detail in exclusions.items():
+        cves.append(renderer.kernel_vex_statement(
+            cve_id, refs, d.getVar('CYCLONEDX_SBOM_SERIAL_PLACEHOLDER'), detail))
+    bb.note('cyclonedx-export: added %d not_affected kernel CVE entries' % len(exclusions))
 
 python do_populate_cyclonedx() {
     """
@@ -414,6 +533,18 @@ python do_populate_cyclonedx() {
         pn_list["extra_dependencies"] = extra_dependencies
     if extra_roots:
         pn_list["extra_roots"] = extra_roots
+
+    # Add "not_affected" VEX entries for kernel CVEs whose affected files were
+    # never compiled, based on the sources actually compiled for this kernel
+    # (only applies to whichever recipe provides virtual/kernel).
+    if (d.getVar('CYCLONEDX_VEX_ADD_KERNEL_CVE') == '1'
+            and cyclonedx_is_kernel(d) and pn_list['pkgs']):
+        # Protect even Unpatched decisions, which need not produce a statement.
+        explicit_ids = {renderer.normalize_cve_id(cve_id) for cve_id in patched_cves}
+        explicit_ids.update(renderer.normalize_cve_id(cve_id)
+                            for cve_id in (d.getVarFlags('CVE_STATUS') or {}))
+        add_kernel_cve_exclusions(d, version, pn_list['pkgs'], cves, explicit_ids)
+
 
     # write partial sbom to the recipes work folder
     write_json(os.path.join(d.getVar("CYCLONEDX_PNDATA_WORKDIR"), f"{pn}.json"), pn_list)

@@ -58,7 +58,7 @@ def _component_refs(sbom):
 
 
 def test_sbom_validates_against_vendored_cyclonedx_16_schema(
-    cold_run, cyclonedx_16_validator
+    cold_run, cyclonedx_validator
 ):
     from tests.integration import schema_validation
 
@@ -68,7 +68,7 @@ def test_sbom_validates_against_vendored_cyclonedx_16_schema(
         "not the CycloneDX 1.6 the vendored schema validates; build-log "
         f"tail:\n{cold_run.build.output_tail}"
     )
-    violations = list(cyclonedx_16_validator.iter_errors(sbom))
+    violations = list(cyclonedx_validator.iter_errors(sbom))
     assert not violations, (
         f"deployed SBOM violates the vendored CycloneDX 1.6 schema:\n"
         f"{schema_validation.describe_errors(violations)}\n"
@@ -77,7 +77,7 @@ def test_sbom_validates_against_vendored_cyclonedx_16_schema(
 
 
 def test_vex_deployed_alongside_and_structurally_sound(
-    cold_run, cyclonedx_16_validator
+    cold_run, cyclonedx_validator
 ):
     from tests.integration import schema_validation
 
@@ -96,7 +96,7 @@ def test_vex_deployed_alongside_and_structurally_sound(
         "the deployed VEX correlates no vulnerabilities at all; build-log "
         f"tail:\n{cold_run.build.output_tail}"
     )
-    violations = list(cyclonedx_16_validator.iter_errors(vex))
+    violations = list(cyclonedx_validator.iter_errors(vex))
     assert not violations, (
         f"deployed VEX violates the vendored CycloneDX 1.6 schema:\n"
         f"{schema_validation.describe_errors(violations)}\n"
