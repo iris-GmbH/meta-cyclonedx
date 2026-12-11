@@ -81,6 +81,34 @@ def test_included_dependency_edges_are_remapped_to_parent_refs():
     assert firmware_entry["dependsOn"] == ["ref-z"]
 
 
+def test_included_dependency_graph_distinguishes_leaves_from_unresolved_edges():
+    image = included_image()
+    image["sbom"]["components"].append(pkg("extra", "1.0", "inc-extra"))
+    image["sbom"]["dependencies"].extend([
+        {"ref": "inc-u", "dependsOn": []},
+        {"ref": "inc-extra", "dependsOn": ["missing"]},
+    ])
+
+    sbom, _vex, _logs = render_docs(parent_facts(included_images=[image]))
+
+    entries = {entry["ref"]: entry["dependsOn"] for entry in sbom["dependencies"]}
+    assert entries["inc-u"] == []
+    assert "inc-extra" not in entries
+
+
+def test_included_leaf_does_not_replace_dependencies_from_another_image():
+    image = included_image()
+    leaf_image = included_image(vex=None)
+    leaf_image["name"] = "recovery"
+    leaf_image["sbom"]["dependencies"][0]["dependsOn"] = []
+
+    sbom, _vex, _logs = render_docs(parent_facts(included_images=[image, leaf_image]))
+
+    zlib_entries = [entry["dependsOn"] for entry in sbom["dependencies"]
+                    if entry["ref"] == "ref-z"]
+    assert zlib_entries == [["inc-u"]]
+
+
 def test_included_vex_references_rewrite_to_the_parent_serial():
     sbom, vex, _logs = render_docs(parent_facts(included_images=[included_image()]))
 

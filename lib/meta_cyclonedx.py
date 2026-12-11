@@ -881,7 +881,7 @@ def _merge_included_images(sbom, vex, included_images, config, spec_version,
                     continue
                 if rdr not in r_depends:
                     r_depends.append(rdr)
-            if not r_depends:
+            if not r_depends and dep_entry.get("dependsOn") != []:
                 continue
             existing_entry = next((x for x in sbom["dependencies"] if x["ref"] == r_ref), None)
             if existing_entry:
