@@ -142,7 +142,7 @@ def test_signature_mutation_regenerates_with_new_serial_numbers(
 
 
 def test_mutated_documents_remain_schema_valid(
-    mutation_runs, cyclonedx_16_validator
+    mutation_runs, cyclonedx_validator
 ):
     from tests.integration import schema_validation
 
@@ -151,7 +151,7 @@ def test_mutated_documents_remain_schema_valid(
         ("SBOM", mutation_runs.mutated.documents.sbom),
         ("VEX", mutation_runs.mutated.documents.vex),
     ):
-        violations = list(cyclonedx_16_validator.iter_errors(document))
+        violations = list(cyclonedx_validator.iter_errors(document))
         assert not violations, (
             f"the regenerated {label} violates the vendored CycloneDX "
             f"1.6 schema:\n{schema_validation.describe_errors(violations)}\n"
@@ -299,7 +299,7 @@ def test_image_extra_package_appears_as_component_with_dependency_edge(
 
 
 def test_image_change_documents_stay_schema_valid(
-    image_change, cyclonedx_16_validator
+    image_change, cyclonedx_validator
 ):
     from tests.integration import schema_validation
 
@@ -308,7 +308,7 @@ def test_image_change_documents_stay_schema_valid(
         ("SBOM", image_change.documents.sbom),
         ("VEX", image_change.documents.vex),
     ):
-        violations = list(cyclonedx_16_validator.iter_errors(document))
+        violations = list(cyclonedx_validator.iter_errors(document))
         assert not violations, (
             f"the image-change {label} violates the vendored CycloneDX 1.6 "
             f"schema:\n{schema_validation.describe_errors(violations)}\n"

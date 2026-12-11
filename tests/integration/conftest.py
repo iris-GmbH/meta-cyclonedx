@@ -341,8 +341,8 @@ def cold_run(kas_build, kas_runs):
 
 
 @pytest.fixture(scope="session")
-def cyclonedx_16_validator():
-    """Validator over the vendored CycloneDX 1.6 JSON schema.
+def cyclonedx_validator():
+    """Validator over the vendored schema for the configured CycloneDX version.
 
     `jsonschema` is an integration-layer-only dependency: the module
     carrying it is imported here, lazily, never at collection time, so the
