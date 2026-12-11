@@ -57,6 +57,44 @@ def test_issues_fall_back_to_the_recipe_purl_without_cpe_match():
         {"ref": f"urn:cdx:{sbom['serialNumber'].split(':')[-1]}/1#ref-o"}]
 
 
+def test_gcc_runtime_report_matches_the_final_gcc_release_without_a_recipe_match():
+    sbom = sbom_with([
+        pkg("gcc", "15.3.0", "ref-release", cpe="cpe:2.3:*:*:gcc:15.3.0:-:*:*:*:*:*:*"),
+        pkg("gcc", "15.3.0", "ref-rc", cpe="cpe:2.3:*:*:gcc:15.3.0:rc1:*:*:*:*:*:*"),
+        pkg("gcc", "15.3.0", "ref-other-vendor",
+            cpe="cpe:2.3:*:other:gcc:15.3.0:-:*:*:*:*:*:*"),
+    ])
+    vex = {"vulnerabilities": []}
+    issue = {"id": "CVE-2024-9", "status": "Patched", "detail": "fixed-version"}
+    cpe = "cpe:2.3:*:*:gcc:15.3.0:*:*:*:*:*:*:*"
+    added = meta_cyclonedx.merge_sbom_cve_check(
+        sbom, vex,
+        report([{"name": name, "cpes": [cpe], "issue": [issue]}
+                for name in ("gcc-runtime", "libgcc")]),
+        base_config())
+
+    assert added == 1
+    assert vex["vulnerabilities"][0]["analysis"]["state"] == "resolved"
+    assert vex["vulnerabilities"][0]["affects"] == [
+        {"ref": f"urn:cdx:{sbom['serialNumber'].split(':')[-1]}/1#ref-release"}]
+
+
+def test_release_cpe_fallback_leaves_ambiguous_reports_unmapped():
+    cpe = r"cpe:2.3:*:*:some\:product:1.0:-:*:*:*:*:*:*"
+    sbom = sbom_with([pkg("one", "1.0", "ref-one", cpe=cpe),
+                      pkg("two", "1.0", "ref-two", cpe=cpe)])
+    vex = {"vulnerabilities": []}
+    report_doc = report([{
+        "name": "alias",
+        "cpes": [r"cpe:2.3:*:*:some\:product:1.0:*:*:*:*:*:*:*"],
+        "issue": [{"id": "CVE-2024-10", "status": "Patched", "detail": "fixed-version"}],
+    }])
+
+    assert meta_cyclonedx.merge_sbom_cve_check(sbom, vex, report_doc, base_config()) == 0
+    sbom["components"].pop()
+    assert meta_cyclonedx.merge_sbom_cve_check(sbom, vex, report_doc, base_config()) == 1
+
+
 def test_patched_version_not_in_range_is_not_affected():
     sbom = sbom_with([pkg("busybox", "1.36", "ref-b")])
     vex = {"vulnerabilities": []}
