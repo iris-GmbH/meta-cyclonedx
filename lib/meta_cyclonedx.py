@@ -90,7 +90,8 @@ _CPE_23_ESCAPED = r"""\\[\\*?!"#$%&'()+,/:;<=>@\[\]^`{|}~ ]"""
 _CPE_23_VALUE = rf"(?:[*-]|(?:\?*|\*?)(?:[a-zA-Z0-9\-\._]|{_CPE_23_ESCAPED})+(?:\?*|\*?))"
 _CPE_23_LANGUAGE = r"(?:[*-]|[a-zA-Z]{2,3}(?:-(?:[a-zA-Z]{2}|[0-9]{3}))?)"
 CPE_23_REGEX = re.compile(
-    rf"cpe:2\.3:[aho*-](?::{_CPE_23_VALUE}){{5}}:{_CPE_23_LANGUAGE}(?::{_CPE_23_VALUE}){{4}}"
+    rf"cpe:2\.3:[aho*-](?::{_CPE_23_VALUE}){{3}}:(?P<update>{_CPE_23_VALUE})"
+    rf":{_CPE_23_VALUE}:{_CPE_23_LANGUAGE}(?::{_CPE_23_VALUE}){{4}}"
 )
 
 #: A url that already carries a scheme is a URI and needs no rewrite.
@@ -701,7 +702,7 @@ def merge_sbom_cve_check(sbom, vex, report, config, log=None):
     Map a completed sbom-cve-check report onto the VEX document.
 
     Issues are attached to the logical components they match in the SBOM
-    (by CPE first, falling back to the recipe purl), duplicate statements
+    (by exact CPE, recipe purl, or unambiguous release CPE), duplicate statements
     already covered by the VEX are skipped, and every remaining issue
     becomes one statement per analysis (id, detail, state). The VEX is
     modified in place; returns the number of added statements.
@@ -726,10 +727,22 @@ def merge_sbom_cve_check(sbom, vex, report, config, log=None):
     statements = {}
     for package in report.get("package", []):
         refs = []
-        for cpe in package.get("cpes", []):
+        cpes = package.get("cpes", [])
+        for cpe in cpes:
             refs += refs_by_cpe.get(cpe, [])
         if not refs:
             refs = refs_by_pn.get(package["name"], [])
+        if not refs:
+            # OE's report uses "*" for update even for final releases.
+            # Match "-" only here, without widening any other CPE field.
+            release_refs = set()
+            for cpe in cpes:
+                match = CPE_23_REGEX.fullmatch(cpe)
+                if match and match["update"] == "*":
+                    start, end = match.span("update")
+                    release_refs.update(refs_by_cpe.get(cpe[:start] + "-" + cpe[end:], ()))
+            if len(release_refs) == 1:
+                refs = list(release_refs)
         if not refs:
             _log(log, 1, f"No SBOM component for sbom-cve-check results of {package['name']}")
             continue
