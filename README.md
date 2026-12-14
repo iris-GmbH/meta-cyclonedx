@@ -429,22 +429,26 @@ Missing or ambiguous source information leaves CVE assessments unchanged.
 
 **Yocto build settings:**
 
-Enable source-aware debug packaging and retain build files in the kernel `.bbappend`:
+Enable source-aware debug packaging in the kernel `.bbappend`:
 
 ```bitbake
 INHIBIT_PACKAGE_DEBUG_SPLIT = "0"
 PACKAGE_DEBUG_SPLIT_STYLE = "debug-with-srcpkg"
 ```
 
-Missing prerequisites produce a warning and skip automatic exclusions.
+Keep the original kernel source and build trees in the build workspace for VEX
+refreshes. If you use `rm_work`, add the kernel recipe to `RM_WORK_EXCLUDE` in
+your distro configuration or `local.conf`, for example `RM_WORK_EXCLUDE += "linux-yocto"`.
+An image restored from sstate alone does not provide these trees. Missing or
+changed trees produce a warning and skip automatic kernel exclusions.
 
-The kernel recipe only records which sources it compiled; the CVE database is
-read after `do_rootfs`, when the image's checked VEX is written (see
-[sbom-cve-check Results](#sbom-cve-check-results)), so new CVE data does not
-rebuild the kernel's CycloneDX data, the root filesystem or the images made
-from it. The VEX written by `do_rootfs` (`CYCLONEDX_EXPORT_VEX`) therefore
-carries no kernel statements; `CYCLONEDX_EXPORT_VEX_LINK` points at the
-checked VEX, which does.
+The kernel recipe records the compiled source paths and a fingerprint of the
+source files and configuration used for matching.
+The CVE database is read after `do_rootfs`, when the image's checked VEX is
+written (see [sbom-cve-check Results](#sbom-cve-check-results)). Database updates
+can refresh those exclusions without rebuilding the kernel's CycloneDX data
+or the root filesystem. `CYCLONEDX_EXPORT_VEX_LINK` points at the checked VEX,
+which includes the automatic kernel exclusions.
 
 ### sbom-cve-check Results
 

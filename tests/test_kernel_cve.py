@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
 import textwrap
 from types import ModuleType, SimpleNamespace
@@ -13,7 +14,8 @@ from unittest.mock import Mock
 import pytest
 
 import meta_cyclonedx
-from meta_cyclonedx_kernel import SourcePaths, find_exclusions
+from meta_cyclonedx_kernel import (SourcePaths, compiled_source_paths, find_exclusions,
+                                   kernel_source_snapshot, uncompiled_c_files)
 
 
 @pytest.fixture
@@ -57,9 +59,13 @@ def save(kernel, cve_id, data):
 
 
 def exclusions(kernel, protected=(), version="6.6.1+git123"):
-    return find_exclusions(kernel.db, kernel.compiled, kernel.mapper, version,
-                           kernel.matcher, protected,
-                           log=lambda *entry: kernel.logs.append(entry))
+    log = lambda *entry: kernel.logs.append(entry)
+    compiled = compiled_source_paths(kernel.compiled, kernel.mapper, log)
+    if not compiled:
+        return {}
+    _, candidates = kernel_source_snapshot(kernel.mapper)
+    uncompiled = uncompiled_c_files(compiled, kernel.mapper, candidates)
+    return find_exclusions(kernel.db, uncompiled, version, kernel.matcher, protected, log)
 
 
 def test_present_absent_and_multiple_c_files(kernel):
@@ -245,9 +251,15 @@ def test_enabled_filter_tracks_matcher_in_assessment_signature(tmp_path):
     class_function("cyclonedx_is_kernel", namespace)
     class_function("cyclonedx_kernel_cve_enabled", namespace)
     configure = class_function("configure_kernel_cve_filter", namespace)
-    values = {"CYCLONEDX_VEX_ADD_KERNEL_CVE": "1", "PROVIDES": "image-test",
+    values = {"CYCLONEDX_VEX_ADD_KERNEL_CVE": "1", "PROVIDES": "virtual/kernel",
               "COREBASE": str(tmp_path), "CYCLONEDX_LAYERDIR": "/layer"}
     d = Mock(getVar=values.get)
+    namespace["bb"].data.inherits_class.return_value = False
+    configure(d)
+    d.appendVarFlag.assert_called_once_with(
+        "do_populate_cyclonedx", "file-checksums", " ${CYCLONEDX_LAYERDIR}/lib/meta_cyclonedx_kernel.py:True")
+    d.reset_mock()
+    values["PROVIDES"] = "image-test"
     namespace["bb"].data.inherits_class.return_value = True
     with pytest.raises(RuntimeError, match="requires an OE-Core revision"):
         configure(d)
@@ -352,15 +364,34 @@ def adapter(kernel, tmp_path, monkeypatch):
                            script=contrib / "improve_kernel_cve_report.py")
 
 
-def test_image_assesses_new_database_using_kernel_facts(kernel, adapter):
+def test_image_assesses_new_database_with_retained_kernel_trees(kernel, adapter):
     protected_id, _ = record(kernel, 1)
     eligible_id, _ = record(kernel, 2)
     record(kernel, 3, files=["drivers/present.c"])
     facts = json.loads(json.dumps(adapter.collect(protected={protected_id})))
+    assert "uncompiled_sources" not in facts
     assert set(adapter.match(facts)) == {eligible_id}
     new_id, _ = record(kernel, 4)
     assert set(adapter.match(facts)) == {eligible_id, new_id}
     adapter.reader.assert_called_once()
+
+
+@pytest.mark.parametrize("tree", ["source", "build"])
+def test_missing_kernel_tree_disables_automatic_exclusions(kernel, adapter, tree):
+    record(kernel)
+    facts = adapter.collect()
+    shutil.rmtree(getattr(kernel, tree))
+    assert adapter.match(facts) == {}
+    assert "retain the original kernel source and build trees" in adapter.bb.warn.call_args.args[0]
+
+
+@pytest.mark.parametrize("tree,filename", [("source", "drivers/absent.c"), ("build", ".config")])
+def test_changed_kernel_tree_disables_automatic_exclusions(kernel, adapter, tree, filename):
+    record(kernel)
+    facts = adapter.collect()
+    (getattr(kernel, tree) / filename).write_text("replacement\n")
+    assert adapter.match(facts) == {}
+    assert "differs from the one used for this image" in adapter.bb.warn.call_args.args[0]
 
 
 @pytest.mark.parametrize("setting,value,config,diagnostic", [
