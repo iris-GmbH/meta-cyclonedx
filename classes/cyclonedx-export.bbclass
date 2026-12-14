@@ -450,10 +450,7 @@ python do_populate_cyclonedx() {
     if extra_roots:
         pn_list["extra_roots"] = extra_roots
 
-    # Record the sources compiled into the kernel (only for whichever recipe
-    # provides virtual/kernel) for the image-level kernel CVE filtering.
-    if (d.getVar('CYCLONEDX_VEX_ADD_KERNEL_CVE') == '1'
-            and pn == d.getVar('PREFERRED_PROVIDER_virtual/kernel') and pn_list['pkgs']):
+    if cyclonedx_kernel_cve_enabled(d) and cyclonedx_is_kernel(d) and pn_list['pkgs']:
         # Protect even Unpatched decisions, which need not produce a statement.
         explicit_ids = {renderer.normalize_cve_id(cve_id) for cve_id in patched_cves}
         explicit_ids.update(renderer.normalize_cve_id(cve_id)
@@ -461,7 +458,6 @@ python do_populate_cyclonedx() {
         facts = collect_kernel_cve_facts(d, version, explicit_ids | {cve['id'] for cve in cves})
         if facts:
             pn_list["kernel_cve"] = facts
-
 
     # write partial sbom to the recipes work folder
     write_json(os.path.join(d.getVar("CYCLONEDX_PNDATA_WORKDIR"), f"{pn}.json"), pn_list)
@@ -1243,7 +1239,7 @@ def resolve_extra_image_sbom_paths(d):
             bb.warn(f"CYCLONEDX_EXTRA_RUNTIME_IMAGE_RECIPES: image data not found for {img_name}")
     return results
 
-def write_cyclonedx_image_data(d, sbom, vex):
+def write_cyclonedx_image_data(d, sbom, vex, fragments):
     import os
     import shutil
 
@@ -1253,8 +1249,13 @@ def write_cyclonedx_image_data(d, sbom, vex):
     bb.utils.mkdirhier(imagedata_dir)
     write_json(os.path.join(imagedata_dir, "bom.json"), sbom)
     write_json(os.path.join(imagedata_dir, "vex.json"), vex)
+    if bb.data.inherits_class("image", d) and cyclonedx_kernel_cve_enabled(d):
+        preferred = d.getVar("PREFERRED_PROVIDER_virtual/kernel")
+        kernels = {pn: fragment["kernel_cve"] for pn, fragment in fragments.items()
+                   if "kernel_cve" in fragment and (not preferred or pn == preferred)}
+        write_json(os.path.join(imagedata_dir, "kernel-cve.json"), kernels)
     # The checked VEX has a separate sstate owner. The manifest selects it
-    # explicitly so disabling sbom-cve-check cannot pick up a stale result.
+    # explicitly so disabling the checked VEX cannot pick up a stale result.
     write_json(os.path.join(imagedata_dir, "manifest.json"), {
         "sbom": "bom.json",
         "vex": "sbom-cve-check/vex.json" if cyclonedx_checked_vex_enabled(d) else "vex.json",
@@ -1420,7 +1421,7 @@ def export_cyclonedx(d):
 
     write_json(export_sbom, sbom)
     write_json(export_vex, vex)
-    write_cyclonedx_image_data(d, sbom, vex)
+    write_cyclonedx_image_data(d, sbom, vex, fragments)
 
     def make_deploy_symlink(target, link_name):
         if link_name and target != link_name:
@@ -1487,36 +1488,13 @@ python () {
 }
 
 def cyclonedx_kernel_cve_enabled(d):
-    return (d.getVar("CYCLONEDX_VEX_ADD_KERNEL_CVE") == "1"
-            and bool(d.getVar("PREFERRED_PROVIDER_virtual/kernel")))
+    return d.getVar("CYCLONEDX_VEX_ADD_KERNEL_CVE") == "1"
 
 def cyclonedx_checked_vex_enabled(d):
     return bb.data.inherits_class("image", d) and (
         bb.data.inherits_class("sbom-cve-check", d) or cyclonedx_kernel_cve_enabled(d))
 
-def cyclonedx_kernel_not_affected(d):
-    """
-    Match the compiled-sources list recorded by the kernel recipe against the
-    CVE database, returning {cve_id: detail} for CVEs whose affected files
-    were never compiled.
-    """
-    import os
-
-    kernel_pn = d.getVar("PREFERRED_PROVIDER_virtual/kernel")
-    pkgarchs = d.getVar("SSTATE_ARCHS").split()
-    pkgarchs.reverse()
-    for pkgarch in pkgarchs:
-        path = os.path.join(d.getVar("CYCLONEDX_PNDATA"), pkgarch, f"{kernel_pn}.json")
-        if os.path.exists(path):
-            break
-    else:
-        bb.debug(1, f"meta-cyclonedx: {kernel_pn} is not part of this image")
-        return {}
-    facts = read_json(path).get("kernel_cve")
-    if not facts:
-        bb.warn(f"meta-cyclonedx: {kernel_pn} recorded no compiled sources for kernel CVE filtering")
-        return {}
-
+def cyclonedx_kernel_not_affected(d, facts):
     kernel_filter = load_kernel_cve_module('meta_cyclonedx_kernel', os.path.join(
         d.getVar('CYCLONEDX_LAYERDIR'), 'lib', 'meta_cyclonedx_kernel.py'))
     try:
@@ -1538,6 +1516,7 @@ def cyclonedx_kernel_not_affected(d):
         facts["protected_ids"], log=_cyclonedx_log)
 
 
+
 python do_cyclonedx_sbom_cve_check() {
     imagedata_dir = os.path.join(d.getVar("CYCLONEDX_IMAGEDATA"), d.getVar("SSTATE_PKGARCH"), d.getVar("PN"))
     sbom = read_json(os.path.join(imagedata_dir, "bom.json"))
@@ -1545,10 +1524,14 @@ python do_cyclonedx_sbom_cve_check() {
     renderer = _cyclonedx_renderer(d)
 
     if cyclonedx_kernel_cve_enabled(d):
-        added = renderer.merge_kernel_cves(
-            sbom, vex, d.getVar("PREFERRED_PROVIDER_virtual/kernel"),
-            cyclonedx_kernel_not_affected(d), log=_cyclonedx_log)
-        bb.note(f"Added {added} not_affected kernel CVE statements to the CycloneDX VEX")
+        kernels = read_json(os.path.join(imagedata_dir, "kernel-cve.json"))
+        if len(kernels) == 1:
+            kernel_pn, facts = next(iter(kernels.items()))
+            added = renderer.merge_kernel_cves(
+                sbom, vex, kernel_pn, cyclonedx_kernel_not_affected(d, facts), log=_cyclonedx_log)
+            bb.note(f"Added {added} not_affected kernel CVE statements to the CycloneDX VEX")
+        elif kernels:
+            bb.warn("CYCLONEDX_VEX_ADD_KERNEL_CVE: multiple kernel providers in the image; leaving CVE assessments unchanged")
 
     if bb.data.inherits_class("sbom-cve-check", d):
         # Restored from sstate, the report keeps the IMAGE_NAME of an older build
