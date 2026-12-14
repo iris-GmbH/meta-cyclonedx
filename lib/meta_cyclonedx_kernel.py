@@ -5,6 +5,7 @@ DWARF source lists are evidence, not a complete inventory. Only exact C files
 with a unique existing source/build mapping may cause automatic exclusions.
 """
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -29,7 +30,7 @@ class SourcePaths:
     return None.
     """
 
-    def __init__(self, roots, source_package_prefix, kernel_src_path, debug_prefix_map="",
+    def __init__(self, roots, source_package_prefix=None, kernel_src_path=None, debug_prefix_map="",
                  external_header_roots=()):
         self.roots = sorted({os.path.abspath(root) for root in roots if root})
         self.external_header_roots = sorted({os.path.abspath(root)
@@ -110,8 +111,64 @@ class SourcePaths:
         return next(iter(matches)) if len(matches) == 1 else None
 
 
-def affected_c_files(record, paths):
-    """All affected entries must supply exact, resolvable C paths."""
+def kernel_source_snapshot(paths):
+    """Identify the retained trees and collect candidate paths for assessment."""
+    def walk_error(error):
+        raise error
+
+    digest = hashlib.sha256()
+    candidates = set()
+    for root in paths.roots:
+        info = os.stat(root)
+        digest.update(os.fsencode(repr((root, info.st_dev, info.st_ino))))
+        for directory, subdirs, filenames in os.walk(root, onerror=walk_error):
+            subdirs[:] = sorted(name for name in subdirs if name != ".git")
+            for name in sorted(filenames):
+                if not name.endswith((".c", ".h")) and name != ".config":
+                    continue
+                path = os.path.join(directory, name)
+                try:
+                    info = os.stat(path)
+                except FileNotFoundError:
+                    if os.path.islink(path):
+                        continue
+                    raise
+                # ctime detects local edits even if the original mtime is restored.
+                digest.update(os.fsencode(repr((path, os.path.realpath(path), info.st_dev,
+                                               info.st_ino, info.st_size, info.st_ctime_ns))))
+                if name.endswith(".c"):
+                    candidates.add(os.path.relpath(path, root))
+    return digest.hexdigest(), candidates
+
+
+def compiled_source_paths(compiled_sources, paths, log):
+    """Resolve debug paths while the kernel recipe's sysroots are available."""
+    prefix = "CYCLONEDX_VEX_ADD_KERNEL_CVE: "
+    if not compiled_sources:
+        log("warn", prefix + "no compiled-source debug information; check kernel packaging/source extraction; leaving CVE assessments unchanged")
+        return set()
+    compiled = set()
+    for source in compiled_sources:
+        mapped = paths.compiled(source)
+        if mapped is None:
+            log("warn", prefix + "unmapped or ambiguous debug source %r; check source/build paths and DEBUG_PREFIX_MAP; leaving CVE assessments unchanged" % source)
+            return set()
+        compiled.add(mapped[1])
+    return compiled
+
+
+def uncompiled_c_files(compiled, paths, candidates):
+    """Find unambiguous uncompiled C paths in the retained kernel trees."""
+    uncompiled = []
+    for path in sorted(candidates):
+        mapped = paths.affected(path)
+        if mapped is not None and mapped[1] not in compiled:
+            uncompiled.append(path)
+    return uncompiled
+
+
+def affected_c_files(record, uncompiled):
+    """All affected entries must name C files recorded as uncompiled."""
     containers = record.get("containers", {})
     if not isinstance(containers, dict):
         return None
@@ -142,32 +199,23 @@ def affected_c_files(record, paths):
         if not isinstance(program_files, list) or not program_files:
             return None
         for path in program_files:
-            mapped = paths.affected(path)
-            if mapped is None:
+            if not isinstance(path, str) or path not in uncompiled:
                 return None
-            files.add(mapped)
+            files.add(path)
     return files or None
 
 
-def find_exclusions(datadir, compiled_sources, paths, version, matcher,
+def find_exclusions(datadir, uncompiled_sources, version, matcher,
                     protected_ids=(), log=lambda level, message: None):
     """Return candidate CVE IDs/details; leave every uncertain case unchanged.
 
     The caller supplies OE-Core's module for version matching. Keeping that API
-    and compiled-source collection outside this module simplifies backports.
+    and recipe-side collection separate from assessment simplifies backports.
     """
     prefix = "CYCLONEDX_VEX_ADD_KERNEL_CVE: "
-    if not compiled_sources:
-        log("warn", prefix + "no compiled-source debug information; check kernel packaging/source extraction; leaving CVE assessments unchanged")
+    uncompiled = set(uncompiled_sources)
+    if not uncompiled:
         return {}
-    compiled = set()
-    for source in compiled_sources:
-        mapped = paths.compiled(source)
-        if mapped is None:
-            log("warn", prefix + "unmapped or ambiguous debug source %r; check source/build paths and DEBUG_PREFIX_MAP; leaving CVE assessments unchanged" % source)
-            return {}
-        _, physical_path = mapped
-        compiled.add(physical_path)
     try:
         kernel_version = matcher.Version(version.split("+git")[0])
     except (ValueError, TypeError, AttributeError):
@@ -196,8 +244,8 @@ def find_exclusions(datadir, compiled_sources, paths, version, matcher,
         if (not isinstance(metadata, dict) or metadata.get("state") != "PUBLISHED"
                 or metadata.get("cveId") != cve_id):
             continue
-        affected = affected_c_files(record, paths)
-        if not affected or any(physical in compiled for _, physical in affected):
+        affected = affected_c_files(record, uncompiled)
+        if not affected:
             continue
         # OE's matcher expects well-formed CVE version metadata. Limit handling
         # of malformed data to this boundary so local assessment errors surface.
@@ -210,5 +258,5 @@ def find_exclusions(datadir, compiled_sources, paths, version, matcher,
             continue
         exclusions[cve_id] = (
             "C-only DWARF heuristic: affected files absent from the normalized "
-            "compiled-source list: " + ", ".join(sorted(path for path, _ in affected)))
+            "compiled-source list: " + ", ".join(sorted(affected)))
     return exclusions

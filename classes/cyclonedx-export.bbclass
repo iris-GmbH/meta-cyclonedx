@@ -205,9 +205,11 @@ python () {
 def configure_kernel_cve_filter(d):
     if not cyclonedx_kernel_cve_enabled(d):
         return
+    filter_path = '${CYCLONEDX_LAYERDIR}/lib/meta_cyclonedx_kernel.py'
+    if cyclonedx_is_kernel(d):
+        d.appendVarFlag('do_populate_cyclonedx', 'file-checksums', ' %s:True' % filter_path)
     if not bb.data.inherits_class('image', d):
         return
-    filter_path = '${CYCLONEDX_LAYERDIR}/lib/meta_cyclonedx_kernel.py'
     script = os.path.join(d.getVar('COREBASE'), 'scripts', 'contrib',
                           'improve_kernel_cve_report.py')
     if not os.path.isfile(script):
@@ -273,24 +275,26 @@ def collect_kernel_cve_facts(d, version, protected_ids):
         bb.warn('CYCLONEDX_VEX_ADD_KERNEL_CVE: %s; leaving CVE assessments unchanged' % problem)
         return
 
+    kernel_filter = load_kernel_cve_module('meta_cyclonedx_kernel', os.path.join(
+        d.getVar('CYCLONEDX_LAYERDIR'), 'lib', 'meta_cyclonedx_kernel.py'))
     try:
-        compiled_sources = get_kernel_compiled_sources(d)
+        mapper = kernel_filter.SourcePaths(
+            [d.getVar('S'), d.getVar('B')], d.getVar('BP'),
+            d.getVar('KERNEL_SRC_PATH'), d.getVar('DEBUG_PREFIX_MAP') or '',
+            external_header_roots=[d.getVar('RECIPE_SYSROOT'), d.getVar('RECIPE_SYSROOT_NATIVE')])
+        compiled = kernel_filter.compiled_source_paths(get_kernel_compiled_sources(d), mapper, _cyclonedx_log)
+        if not compiled:
+            return
+        fingerprint, _ = kernel_filter.kernel_source_snapshot(mapper)
     except (OSError, ValueError) as error:
         bb.warn('CYCLONEDX_VEX_ADD_KERNEL_CVE: %s; leaving CVE assessments unchanged' % error)
         return
-
     return {
         "version": version,
-        "compiled_sources": sorted(compiled_sources),
+        "compiled_sources": sorted(compiled),
         "protected_ids": sorted(protected_ids),
-        "source_paths": {
-            "roots": [d.getVar('S'), d.getVar('B')],
-            "source_package_prefix": d.getVar('BP'),
-            "kernel_src_path": d.getVar('KERNEL_SRC_PATH'),
-            "debug_prefix_map": d.getVar('DEBUG_PREFIX_MAP') or '',
-            "external_header_roots": [d.getVar('RECIPE_SYSROOT'),
-                                      d.getVar('RECIPE_SYSROOT_NATIVE')],
-        },
+        "source_roots": mapper.roots,
+        "tree_fingerprint": fingerprint,
     }
 
 python do_populate_cyclonedx() {
@@ -1501,6 +1505,20 @@ def cyclonedx_kernel_not_affected(d, facts):
     kernel_filter = load_kernel_cve_module('meta_cyclonedx_kernel', os.path.join(
         d.getVar('CYCLONEDX_LAYERDIR'), 'lib', 'meta_cyclonedx_kernel.py'))
     try:
+        if not facts.get("source_roots"):
+            raise ValueError('kernel build metadata has no source roots; rebuild the kernel CycloneDX data')
+        mapper = kernel_filter.SourcePaths(facts["source_roots"])
+        fingerprint, candidates = kernel_filter.kernel_source_snapshot(mapper)
+        if fingerprint != facts.get("tree_fingerprint"):
+            raise ValueError('kernel source or build tree differs from the one used for this image')
+    except (OSError, ValueError) as error:
+        bb.warn('CYCLONEDX_VEX_ADD_KERNEL_CVE: retain the original kernel source and build trees (%s); '
+                'leaving CVE assessments unchanged' % error)
+        return {}
+    uncompiled = kernel_filter.uncompiled_c_files(set(facts["compiled_sources"]), mapper, candidates)
+    if not uncompiled:
+        return {}
+    try:
         matcher = load_kernel_cve_module('improve_kernel_cve_report', os.path.join(
             d.getVar('COREBASE'), 'scripts', 'contrib', 'improve_kernel_cve_report.py'))
     except ImportError as error:
@@ -1509,15 +1527,9 @@ def cyclonedx_kernel_not_affected(d, facts):
     datadir = d.getVar('CYCLONEDX_KERNEL_CVE_DB_DIR')
     if not os.path.isdir(datadir):
         bb.fatal('CYCLONEDX_VEX_ADD_KERNEL_CVE: missing CVE database: %s' % datadir)
-    try:
-        mapper = kernel_filter.SourcePaths(**facts["source_paths"])
-    except ValueError as error:
-        bb.warn('CYCLONEDX_VEX_ADD_KERNEL_CVE: %s; leaving CVE assessments unchanged' % error)
-        return {}
     return kernel_filter.find_exclusions(
-        datadir, facts["compiled_sources"], mapper, facts["version"], matcher,
+        datadir, uncompiled, facts["version"], matcher,
         facts["protected_ids"], log=_cyclonedx_log)
-
 
 
 python do_cyclonedx_sbom_cve_check() {
