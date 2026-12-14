@@ -25,6 +25,7 @@ PATCHED = "CVE-2099-0008"
 IGNORED = "CVE-2099-0009"
 ADDED = "CVE-2099-0011"
 RETAINED = {f"CVE-2099-{number:04d}" for number in (2, 3, 4, 5, 6, 7, 10)}
+VEX_LINK = kas_env.MANIFEST_NAME.removesuffix(".manifest") + ".cyclonedx.vex.json"
 
 
 @pytest.fixture(scope="module")
@@ -51,7 +52,9 @@ def kernel_cve_runs(container_runtime):
         assert len(paths) == 1, (
             f"expected one kernel packaging evidence file, got {paths};\n{record.output_tail}")
         evidence = json.loads(paths[0].read_text())
-        documents = record.documents
+        vex_name = VEX_LINK if enabled == "1" else kas_env.VEX_NAME
+        documents = SimpleNamespace(sbom=record.documents.sbom,
+                                    vex=record.documents.document(vex_name, "image VEX"))
         # Capture immediately: later profiles reuse the same deploy paths.
         for filename, data in (("bom.json", documents.sbom), ("vex.json", documents.vex),
                                ("packaging.json", evidence)):
@@ -77,12 +80,15 @@ def test_kernel_and_module_have_real_packaging_debug_evidence(kernel_cve_runs):
 def test_disabled_filter_adds_no_database_task_or_automatic_assessment(kernel_cve_runs):
     run = kernel_cve_runs["disabled"]
     assert run.evidence["database_in_graph"] is False
+    assert not any("sbom-cve-check-update-cvelist-native_" in task
+                   for task in run.record.reran_tasks)
     assert set(statements(run)) == {PATCHED, IGNORED}
 
 
 def test_only_uncompiled_c_case_is_automatically_excluded(kernel_cve_runs):
     run = kernel_cve_runs["enabled"]
-    assert run.evidence["database_in_graph"] is True
+    assert run.evidence["database_in_graph"] is False
+    assert EXCLUDED not in {entry["id"] for entry in run.record.documents.vex["vulnerabilities"]}
     cves = statements(run)
     assert set(cves) == {EXCLUDED, PATCHED, IGNORED}
     assert RETAINED.isdisjoint(cves)
@@ -127,18 +133,18 @@ def test_filtering_leaves_image_sbom_unchanged(kernel_cve_runs):
         assert document_compare.first_difference(sboms[0], sbom) is None
 
 
-def test_database_revision_refreshes_assessment_without_kernel_recompilation(kernel_cve_runs):
+def test_database_revision_refreshes_assessment_without_rebuilding_kernel_or_image(kernel_cve_runs):
     before, after = kernel_cve_runs["enabled"], kernel_cve_runs["updated"]
-    assert before.evidence["database_revision"] == REVISION_ONE
-    assert after.evidence["database_revision"] == REVISION_TWO
     assert ADDED not in statements(before)
     assert set(statements(after)) == {EXCLUDED, PATCHED, IGNORED, ADDED}
     tasks = after.record.reran_tasks
     assert any("/sbom-cve-check-update-cvelist-native_" in task and task.endswith(":do_patch")
                for task in tasks), after.record.output_tail
-    assert any("/linux-yocto_" in task and task.endswith(":do_populate_cyclonedx")
+    assert any(task.endswith(":do_cyclonedx_sbom_cve_check")
                for task in tasks), after.record.output_tail
-    assert not any("/linux-yocto_" in task and task.endswith(":do_compile")
+    assert not any("/linux-yocto_" in task and task.endswith((":do_populate_cyclonedx", ":do_compile"))
+                   for task in tasks), after.record.output_tail
+    assert not any(task.rsplit(":", 1)[-1].startswith(("do_rootfs", "do_image"))
                    for task in tasks), after.record.output_tail
 
 
