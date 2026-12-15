@@ -1484,6 +1484,9 @@ python () {
             if cyclonedx_kernel_cve_enabled(d):
                 d.appendVarFlag("do_cyclonedx_sbom_cve_check", "depends",
                                 " sbom-cve-check-update-cvelist-native:do_patch")
+        else:
+            # Clear the checked task's sstate output before deploying the base VEX link.
+            bb.build.addtask("do_cyclonedx_sbom_cve_check", "do_deploy_cyclonedx", None, d)
         if (d.getVar("CYCLONEDX_INCLUDE_UNPATCHED_VULNS") == "1"
                 and not bb.data.inherits_class("sbom-cve-check", d)):
             bb.warn(f"meta-cyclonedx: CYCLONEDX_INCLUDE_UNPATCHED_VULNS needs the sbom-cve-check class for {d.getVar('PN')}")
@@ -1533,6 +1536,8 @@ def cyclonedx_kernel_not_affected(d, facts):
 
 
 python do_cyclonedx_sbom_cve_check() {
+    if not cyclonedx_checked_vex_enabled(d):
+        return
     imagedata_dir = os.path.join(d.getVar("CYCLONEDX_IMAGEDATA"), d.getVar("SSTATE_PKGARCH"), d.getVar("PN"))
     sbom = read_json(os.path.join(imagedata_dir, "bom.json"))
     vex = read_json(os.path.join(imagedata_dir, "vex.json"))
