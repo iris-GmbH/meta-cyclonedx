@@ -36,6 +36,7 @@ def kernel_cve_runs(container_runtime):
         ("disabled", "0", REVISION_ONE),
         ("enabled", "1", REVISION_ONE),
         ("updated", "1", REVISION_TWO),
+        ("disabled-again", "0", REVISION_ONE),
     ):
         record = recorder.invoke(
             "kernel-cve-" + name, config=CONFIG,
@@ -52,9 +53,8 @@ def kernel_cve_runs(container_runtime):
         assert len(paths) == 1, (
             f"expected one kernel packaging evidence file, got {paths};\n{record.output_tail}")
         evidence = json.loads(paths[0].read_text())
-        vex_name = VEX_LINK if enabled == "1" else kas_env.VEX_NAME
         documents = SimpleNamespace(sbom=record.documents.sbom,
-                                    vex=record.documents.document(vex_name, "image VEX"))
+                                    vex=record.documents.document(VEX_LINK, "image VEX"))
         # Capture immediately: later profiles reuse the same deploy paths.
         for filename, data in (("bom.json", documents.sbom), ("vex.json", documents.vex),
                                ("packaging.json", evidence)):
@@ -78,11 +78,12 @@ def test_kernel_and_module_have_real_packaging_debug_evidence(kernel_cve_runs):
 
 
 def test_disabled_filter_adds_no_database_task_or_automatic_assessment(kernel_cve_runs):
-    run = kernel_cve_runs["disabled"]
-    assert run.evidence["database_in_graph"] is False
-    assert not any("sbom-cve-check-update-cvelist-native_" in task
-                   for task in run.record.reran_tasks)
-    assert set(statements(run)) == {PATCHED, IGNORED}
+    for name in ("disabled", "disabled-again"):
+        run = kernel_cve_runs[name]
+        assert run.evidence["database_in_graph"] is False
+        assert not any("sbom-cve-check-update-cvelist-native_" in task
+                       for task in run.record.reran_tasks)
+        assert set(statements(run)) == {PATCHED, IGNORED}
 
 
 def test_only_uncompiled_c_case_is_automatically_excluded(kernel_cve_runs):
@@ -138,10 +139,10 @@ def test_database_revision_refreshes_assessment_without_rebuilding_kernel_or_ima
     assert ADDED not in statements(before)
     assert set(statements(after)) == {EXCLUDED, PATCHED, IGNORED, ADDED}
     tasks = after.record.reran_tasks
-    assert any("/sbom-cve-check-update-cvelist-native_" in task and task.endswith(":do_patch")
-               for task in tasks), after.record.output_tail
+    # A previous run may already have produced the VEX for this DB revision.
+    restored = kas_env.setscene_restored_tasks(after.record.log)
     assert any(task.endswith(":do_cyclonedx_sbom_cve_check")
-               for task in tasks), after.record.output_tail
+               for task in tasks | restored), after.record.output_tail
     assert not any("/linux-yocto_" in task and task.endswith((":do_populate_cyclonedx", ":do_compile"))
                    for task in tasks), after.record.output_tail
     assert not any(task.rsplit(":", 1)[-1].startswith(("do_rootfs", "do_image"))
