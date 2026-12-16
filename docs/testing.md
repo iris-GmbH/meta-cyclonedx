@@ -18,11 +18,17 @@ Prerequisites:
   `KAS_CONTAINER_ENGINE=podman|docker` to override the probe, or
   `KAS_CONTAINER_ENGINE=none` to select direct mode (see below) — the
   probe itself never selects direct mode implicitly.
-- The kas tool arrives as the tag-pinned git submodule under `tools/kas`;
-  the fixture initializes it automatically (`git submodule update --init
-tools/kas`), and the wrapper's container-image version stays in
-  lockstep with the pin; a missing-or-unfetchable checkout or a pin
-  mismatch skips the matrix with the reason rather than erroring.
+- The kas tool is fetched on demand: on the matrix's first
+  container-mode invocation the harness shallow-clones the release
+  pinned in `kas-version.txt` at the repository root into the
+  git-ignored `.integration/` workspace, reusing a checkout that
+  already sits at the pin and removing-plus-refetching one that sits at
+  any other tag; direct mode performs no kas checkout at all. Set
+  `KAS_REPO_URL` to clone from a mirror instead of the default
+  https://github.com/siemens/kas. The wrapper's container-image
+  version stays in lockstep with the pin; a failed fetch or a pin
+  mismatch surfaces as an error — only a missing container runtime
+  (above) skips.
 - Network access (upstream clones + source downloads).
 - The `jsonschema` Python package, used only by the integration layer to
   validate the deployed documents against the CycloneDX 1.6 JSON schema
@@ -66,20 +72,26 @@ source/build trees are retained for filtering.
 ## Invocation modes
 
 **Container mode** (the default, and what the probe always selects when
-the override is unset) drives the build through the submodule's
-`tools/kas/kas-container` wrapper, which runs kas inside the pinned kas
-release container. **Direct mode** (`KAS_CONTAINER_ENGINE=none`) execs
-the kas tool installed in the current environment — on the CI runners,
-the runner Pod *is* that image (see the CI tiers below) — and never
-nests a second container engine, privileged or otherwise. Its version
-tie compares the executing kas's reported version against the submodule
-pin; a mismatch skips the matrix with the reason, like every other
-prerequisite gap. Mode selection is never inferred: byte-identity
-claims must not hinge on what happens to be installed, so an unset
-variable keeps container-mode behavior byte-for-byte.
+the override is unset) drives the build through the `kas-container`
+wrapper of the kas checkout the harness fetched into
+`.integration/kas`, which runs kas inside the pinned kas release
+container. **Direct mode** (`KAS_CONTAINER_ENGINE=none`) execs the kas
+tool installed in the current environment — on the CI runners, the
+runner Pod *is* that image (see the CI tiers below) — and never nests a
+second container engine, privileged or otherwise; it performs no kas
+checkout at all. Its version tie compares the executing kas's reported
+version against the `kas-version.txt` pin. Only the missing-engine
+case above skips: a failed fetch of the pinned kas, a wrapper script
+whose version disagrees with the pin, and an installed kas disagreeing
+with it all surface as errors, so acceptance evidence never quietly
+comes from the wrong setup. Mode selection is never inferred:
+byte-identity claims must not hinge on what happens to be installed, so
+an unset variable keeps container-mode behavior byte-for-byte.
 
 If Docker's bridge cannot reach source mirrors but the host can, set
 `KAS_TEST_RUNTIME_ARGS="--network=host"`; direct mode ignores it.
+`KAS_REPO_URL` likewise overrides only the harness's kas fetch, never
+the build's source mirrors.
 
 Checkout, build directory, downloads, and sstate cache all live under the
 single git-ignored `.integration/` directory, and `rm_work` caps the work
@@ -89,6 +101,21 @@ finish in minutes. Deleting `.integration/` is a complete reset. On
 worktrees stored on NFS the build directory is transparently placed on
 NFS-safe storage under `${TMPDIR:-/var/tmp}`, kept reachable at
 `.integration/build` via a symlink — BitBake refuses its `TMPDIR` on NFS.
+
+The layer declares no submodules: a plain `git clone` is the complete
+checkout, and the harness fetches kas into the workspace above instead.
+An older clone still carries the removed `tools/kas` submodule; release
+it with `git submodule deinit tools/kas` (`git submodule deinit -f --
+tools/kas` if its working tree is dirty) *before* updating to the
+cutover commit — deinit only works while the submodule is declared.
+A checkout that is already past the cutover cannot deinit (git answers
+`error: pathspec 'tools/kas' did not match any file(s) known to git`)
+and, from the update itself, has kept the now-untracked directory
+(git warned `unable to rmdir 'tools/kas': Directory not empty`); delete
+that leftover with `rm -rf tools/kas` and, optionally, the stale
+`.git/modules/tools/kas` metadata. Either route leaves `git status` and
+`git submodule status` clean; leftover `.git/modules` metadata in the
+common directory is harmless — nothing references it any more.
 
 In one session the acceptance matrix re-invokes that same build through
 the kas wrapper and records every run against the same workspace:
@@ -223,7 +250,7 @@ The runners are maintainer-provided and self-managed; this project's
 instance is autoscaling Kubernetes jobs (actions-runner-controller scale
 sets): ephemeral Pods, one job per Pod, never privileged, with ≥ 64 GB
 node-local scratch. The runner Pod *is* the runner image — the kas
-release image named by the `tools/kas` submodule pin, plus the Actions
+release image named by the `kas-version.txt` pin, plus the Actions
 runner binary, pytest, and jsonschema — built by the dispatch-only
 `runner-image` workflow into the same repository's own package
 namespace (`ghcr.io/<owner>/<repo>/kas-runner:<kas-version>-<runner-version>`),
