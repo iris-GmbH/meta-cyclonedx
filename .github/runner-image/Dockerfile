@@ -5,13 +5,16 @@
 # image-installed kas directly (direct mode) — no nested container
 # engine, no privileged Pod.
 #
-# The base is the kas project's release image at the version the
-# tools/kas submodule pin names; the harness's version tie enforces the
-# equality at run time, so a pin bump and an image rebuild ride the same
-# PR. The build workflow (runner-image.yml) resolves the pin and passes
-# it as KAS_TAG; it publishes to this repository's own package
+# The base is the kas project's release image at the version the kas
+# release pin — the one-line kas-version.txt at the repository root —
+# names; the harness's version tie enforces the equality at run time,
+# so a pin bump and an image rebuild ride the same PR. The build
+# workflow (runner-image.yml) resolves the pin from that file and
+# passes it as KAS_TAG; it publishes to this repository's own package
 # namespace, so fork and upstream need no cross-repo package trust.
 
+# Decorative default only: the build workflow always overrides it with
+# the value read from kas-version.txt at the repository root.
 ARG KAS_TAG=5.5
 FROM ghcr.io/siemens/kas/kas:${KAS_TAG}
 
