@@ -150,29 +150,30 @@ class KasRunRecorder:
                     f"{failed.output_tail}"
                 )
         if not self._pinned:
-            try:
-                kas_env.ensure_kas_submodule()
-                if self.engine == kas_env.KAS_DIRECT:
-                    running = kas_env.direct_kas_version()
-                    if running is None:
-                        raise RuntimeError(
-                            "KAS_CONTAINER_ENGINE=none selects direct mode, "
-                            "but no kas executable is on PATH; install the "
-                            "kas tool (the CI runner image ships it) or unset "
-                            "the override"
-                        )
-                    tag, version = kas_env.check_kas_pin(running_version=running)
-                else:
-                    tag, version = kas_env.check_kas_pin()
-            except (RuntimeError, subprocess.CalledProcessError) as exc:
-                # Prerequisite gaps (submodule not checked out and not
-                # fetchable — a git fetch failure surfaces as
-                # CalledProcessError through the _git helpers —, a pin
-                # or version-tie mismatch, or direct mode without a kas
-                # tool) skip the matrix with the reason, as contributor
-                # documentation promises, rather than erroring out of
-                # every run at once.
-                pytest.skip(str(exc) or repr(exc))
+            # Error/skip invariant: only the runtime probe skips (the
+            # container_runtime fixture). Every prerequisite gap past it
+            # — a failed fetch of the pinned kas, a version tie
+            # disagreeing with the pin file, or direct mode without a
+            # kas tool — raises, so acceptance evidence never quietly
+            # comes from the wrong setup.
+            if self.engine == kas_env.KAS_DIRECT:
+                # Direct mode performs no kas checkout at all: the
+                # runner image ships the kas tool itself.
+                running = kas_env.direct_kas_version()
+                if running is None:
+                    raise RuntimeError(
+                        "KAS_CONTAINER_ENGINE=none selects direct mode, "
+                        "but no kas executable is on PATH; install the "
+                        "kas tool (the CI runner image ships it) or unset "
+                        "the override"
+                    )
+                tag, version = kas_env.check_kas_pin(running_version=running)
+            else:
+                # First container-mode invocation fetches the pinned
+                # kas release into the integration workspace (no-op
+                # once a checkout at the pin exists).
+                kas_env.ensure_kas_checkout()
+                tag, version = kas_env.check_kas_pin()
             print(f"kas {version} (tag {tag}) via {self.engine}", file=sys.stderr)
             self._pinned = True
         kas_env.ensure_fixture_layer()
@@ -316,6 +317,13 @@ class RunDocuments:
 def container_runtime():
     engine = kas_env.detect_container_runtime()
     if engine is None:
+        # Error/skip invariant (ticket #182 criterion 5): the matrix
+        # skips only when the probe finds no engine and no engine
+        # override is set; an override naming a missing binary is a
+        # broken setup and must error, never quietly skip green.
+        gap = kas_env.engine_override_gap()
+        if gap is not None:
+            raise RuntimeError(gap)
         pytest.skip(kas_env.SKIP_HINT)
     return engine
 

@@ -96,17 +96,17 @@ def test_direct_kas_version_without_kas_on_path_never_runs_anything():
 
 def test_direct_version_tie_passes_on_equal_versions():
     assert kas_env.check_kas_pin(
-        running_version="5.5", describe=lambda: "5.5"
+        running_version="5.5", pin=lambda: "5.5"
     ) == ("5.5", "5.5")
 
 
 def test_direct_version_tie_normalizes_the_v_prefix():
     assert kas_env.check_kas_pin(
-        running_version="v5.5", describe=lambda: "v5.5"
+        running_version="v5.5", pin=lambda: "v5.5"
     ) == ("v5.5", "5.5")
 
 
 def test_direct_version_tie_mismatch_names_both_sides():
     with pytest.raises(RuntimeError) as excinfo:
-        kas_env.check_kas_pin(running_version="6.0", describe=lambda: "5.5")
+        kas_env.check_kas_pin(running_version="6.0", pin=lambda: "5.5")
     assert "6.0" in str(excinfo.value) and "5.5" in str(excinfo.value)

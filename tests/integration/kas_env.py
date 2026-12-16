@@ -37,8 +37,19 @@ SBOM_NAME = f"{TARGET}.cyclonedx.bom.json"
 VEX_NAME = f"{TARGET}.cyclonedx.vex.json"
 MANIFEST_NAME = f"{TARGET}-{MACHINE}.rootfs.manifest"
 
-#: Tag-pinned kas tool submodule (its wrapper script pins the container image).
-KAS_DIR = REPO_ROOT / "tools" / "kas"
+#: Kas release pin: the tracked one-line file at the repository root,
+#: the single kas version constant read by the harness and by the
+#: runner-image workflow.
+KAS_PIN_FILE = REPO_ROOT / "kas-version.txt"
+
+#: Default clone source for the on-demand kas checkout; the
+#: ``KAS_REPO_URL`` environment variable overrides it.
+KAS_REPO_URL = "https://github.com/siemens/kas"
+
+#: On-demand checkout of the pinned kas release, shallow-cloned by
+#: ensure_kas_checkout into the git-ignored workspace (its wrapper
+#: script pins the container image).
+KAS_DIR = WORKSPACE / "kas"
 KAS_CONTAINER = KAS_DIR / "kas-container"
 
 #: The fixture layer: an untracked, fixture-initialized local (URL-less)
@@ -143,54 +154,145 @@ def detect_container_runtime(which=shutil.which, get=None):
     return None
 
 
+def engine_override_gap(which=shutil.which, get=None):
+    """Why a missing engine *with* an engine override is an error, or None.
+
+    *detect_container_runtime* answers None both when no engine is
+    installed and when ``KAS_CONTAINER_ENGINE`` names a binary that is
+    not on PATH. Only the first may skip the matrix (ticket #182
+    criterion 5): a mis-set override is a broken runner setup and must
+    error, so the skip decision asks here. Returns an error message
+    naming the override when one is set (to a value other than
+    *KAS_DIRECT*) and its binary is missing, and None when no override
+    is set or it resolves — the pure no-engine case. ``which``/``get``
+    are injection points for testing, as in detect_container_runtime.
+    """
+    get = os.environ.get if get is None else get
+    override = get("KAS_CONTAINER_ENGINE")
+    if override is None or override == KAS_DIRECT:
+        return None
+    if which(override):
+        return None
+    return (
+        f"KAS_CONTAINER_ENGINE={override!r} names a container engine "
+        "whose binary is not on PATH; install it or unset the override "
+        "(a mis-set engine override must error, not skip)"
+    )
+
+
 def _git(*args, cwd=REPO_ROOT):
     return subprocess.run(
         ["git", *args], cwd=cwd, capture_output=True, text=True, check=True
     ).stdout
 
 
-def ensure_kas_submodule():
-    """Initialize the kas submodule automatically if it is not checked out."""
-    status = _git("submodule", "status", "--", "tools/kas")
-    if status.startswith("-"):
-        _git("submodule", "update", "--init", "--", "tools/kas")
-    if not KAS_CONTAINER.is_file():
-        raise RuntimeError(
-            f"{KAS_CONTAINER} is missing; `git submodule update --init "
-            "tools/kas` did not produce a checkout"
+class KasFetchError(RuntimeError):
+    """The pinned kas release could not be fetched or checked out."""
+
+
+def _head_tags(dest):
+    """The release tags pointing at HEAD of the checkout at *dest*.
+
+    ``git tag --points-at HEAD`` prints one tag per line, so several
+    tags may name the same release commit; every name is returned, in
+    output order, and an unreadable checkout yields no tags at all.
+    """
+    try:
+        return _git("tag", "--points-at", "HEAD", cwd=dest).split()
+    except (subprocess.CalledProcessError, OSError):
+        return []
+
+
+def ensure_kas_checkout(dest=KAS_DIR, get=None, pin=None,
+                        run=subprocess.run, head_tags=None):
+    """Fetch the pinned kas release into the workspace; idempotent.
+
+    A shallow single-branch clone of the pinned tag lands at *dest* (the
+    git-ignored integration workspace by default); an existing checkout
+    whose HEAD carries the pinned tag is reused untouched, and one
+    without that tag — or whose tags cannot be read at all — is removed
+    and refetched. The clone result is verified the same way, because
+    ``git clone --branch`` prefers a branch over an identically named
+    tag: a mirror with a moved branch could otherwise hand over an
+    unreleased checkout whose wrapper still reports the pinned version
+    and would pass the version tie. Any fetch or checkout mismatch
+    raises *KasFetchError*, naming the URL. ``get``/``pin``/``run``/
+    ``head_tags`` are injection points for testing; returns the checkout
+    path.
+    """
+    get = os.environ.get if get is None else get
+    url = get("KAS_REPO_URL") or KAS_REPO_URL
+    tag = (kas_pin if pin is None else pin)()
+    head_tags = _head_tags if head_tags is None else head_tags
+    if dest.is_dir() and tag in head_tags(dest):
+        return dest
+    if dest.exists():
+        shutil.rmtree(dest)
+    command = ["git", "clone", "--depth", "1", "--branch", tag,
+               "--single-branch", url, str(dest)]
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        run(command, capture_output=True, text=True, check=True)
+    except (subprocess.CalledProcessError, OSError) as exc:
+        raise KasFetchError(
+            f"could not fetch kas release {tag!r} from {url} into "
+            f"{dest}: {exc}; set KAS_REPO_URL to override the clone "
+            f"source (default {KAS_REPO_URL})"
+        ) from exc
+    if not (dest / KAS_CONTAINER.name).is_file():
+        raise KasFetchError(
+            f"the kas checkout cloned from {url} into {dest} carries no "
+            f"{KAS_CONTAINER.name}; KAS_REPO_URL must name the kas "
+            f"repository (default {KAS_REPO_URL})"
         )
+    if tag not in head_tags(dest):
+        raise KasFetchError(
+            f"the kas checkout cloned from {url} into {dest} does not sit "
+            f"at the pinned tag {tag!r} — git clone --branch prefers a "
+            f"branch over an identically named tag, so the clone source "
+            f"must carry {tag!r} as a release tag; set KAS_REPO_URL to "
+            f"override the clone source (default {KAS_REPO_URL})"
+        )
+    return dest
 
 
-def _pin_tag():
-    return _git("describe", "--tags", "--exact-match", cwd=KAS_DIR).strip()
+def kas_pin(path=KAS_PIN_FILE):
+    """The pinned kas release tag: the one-line pin file's value."""
+    tag = path.read_text().strip()
+    if not tag:
+        raise RuntimeError(f"{path} does not name a kas release tag")
+    return tag
 
 
-def check_kas_pin(running_version=None, describe=None):
-    """Verify the executing kas's version tie to the submodule pin.
+def check_kas_pin(running_version=None, pin=None):
+    """Verify the executing kas's version tie to the release pin file.
 
-    Returns ``(tag, version)``. Raises if the submodule is not checked
-    out at a release tag or the versions diverged — the skip-with-reason
-    philosophy of the matrix: acceptance evidence never silently comes
-    from the wrong userland.
+    Returns ``(tag, version)``. Raises if the versions diverged —
+    acceptance evidence must never silently come from the wrong
+    userland, so a divergence is an error, not a skip.
 
-    Container mode (no *running_version*): the wrapper's container-image
-    pin must match the submodule tag — the wrapper derives its default
-    image tag from the ``KAS_CONTAINER_SCRIPT_VERSION`` baked into the
-    tagged script, so tag and script version staying equal is what keeps
-    the container image in lockstep with the pin.
+    Container mode (no *running_version*): the fetched checkout's
+    wrapper script must carry the pinned release — the wrapper derives
+    its default image tag from the ``KAS_CONTAINER_SCRIPT_VERSION``
+    baked into the script at that tag, so pin and script version
+    staying equal is what keeps the container image in lockstep with
+    the pin (it also proves the clone source is the real kas
+    repository, not a mirror with a moved tag).
 
     Direct mode (*running_version*: what the executing kas tool reports
     about itself, see direct_kas_version): v-normalized, it must equal
-    the submodule's release tag — the runner image is built FROM the
-    pinned kas release, so a drift here means the wrong image answered.
+    the pin — the runner image is built FROM the pinned kas release,
+    so a drift here means the wrong image answered. ``pin`` is the pin
+    seam (a callable returning the tag; the default reads the pin
+    file).
     """
-    tag = (_pin_tag if describe is None else describe)()
+    tag = (kas_pin if pin is None else pin)()
     if running_version is not None:
         version = running_version.lstrip("v")
         if tag.lstrip("v") != version:
             raise RuntimeError(
                 f"the executing kas reports version {running_version!r}, "
-                f"but the submodule pin is tag {tag!r}; the kas running the "
+                f"but the kas release pin is {tag!r}; the kas running the "
                 "matrix and the pinned kas release must stay in lockstep"
             )
         return tag, version
@@ -202,14 +304,15 @@ def check_kas_pin(running_version=None, describe=None):
     if script_version is None:
         raise RuntimeError(
             f"{KAS_CONTAINER} does not carry a KAS_CONTAINER_SCRIPT_VERSION "
-            "line; is the submodule a real kas release checkout?"
+            "line; is the fetched checkout a real kas release checkout?"
         )
     version = script_version.group(1)
     if tag.lstrip("v") != version:
         raise RuntimeError(
-            f"kas submodule checked out at {tag!r}, but the wrapper pins "
-            f"container image version {version!r}; check the submodule out "
-            "at the recorded release tag"
+            f"the fetched kas checkout's wrapper pins container image "
+            f"version {version!r}, but the kas release pin is {tag!r}; "
+            "fetch the pinned release (KAS_REPO_URL names the clone "
+            "source)"
         )
     return tag, version
 
@@ -220,9 +323,9 @@ def direct_kas_version(which=shutil.which, run=subprocess.run):
     ``kas --version`` prints e.g.
     ``kas 5.5 (configuration format version 19, ...)``; the first
     version token is the direct-mode version-tie input. ``None`` means
-    no kas is on PATH (or it reported nothing parseable) — direct mode
-    then skips the matrix with the reason, matching the wrapper pin
-    check's philosophy. ``which``/``run`` are injection points for
+    no kas is on PATH (or it reported nothing parseable); direct mode
+    then surfaces that as an error naming the override — it performs no
+    kas checkout of its own. ``which``/``run`` are injection points for
     testing.
     """
     kas = which("kas")
@@ -619,14 +722,15 @@ def runtime_env_args(env):
 def kas_invocation(engine, extra_env=None, config="kas.yml"):
     """The (command, process-env extras) for one kas build invocation.
 
-    Container mode drives kas through the submodule's wrapper
-    (*KAS_CONTAINER*), whose environment whitelist forces *extra_env*
-    onto the --runtime-args channel (see runtime_env_args). Direct mode
-    execs the kas tool installed in the current image — a plain
-    invocation, no wrapper argument chain — so *extra_env* rides the
-    process environment instead, and the project config's env: block
-    forwards it into BitBake the same way; the R5 install-list change
-    reaches the build config identically in both modes.
+    Container mode drives kas through the fetched checkout's wrapper
+    (*KAS_CONTAINER*, see ensure_kas_checkout), whose environment
+    whitelist forces *extra_env* onto the --runtime-args channel (see
+    runtime_env_args). Direct mode execs the kas tool installed in the
+    current image — a plain invocation, no wrapper argument chain — so
+    *extra_env* rides the process environment instead, and the project
+    config's env: block forwards it into BitBake the same way; the R5
+    install-list change reaches the build config identically in both
+    modes.
     """
     if engine == KAS_DIRECT:
         return ["kas", "build", config], dict(extra_env or {})
