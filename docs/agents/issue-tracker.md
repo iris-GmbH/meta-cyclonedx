@@ -2,6 +2,15 @@
 
 Issues and specs for this repo live as GitHub issues on the main repository (`iris-GmbH/meta-cyclonedx`). Use the `gh` CLI for all operations.
 
+## Terminology
+
+This repository (`iris-GmbH/meta-cyclonedx`) **is** upstream. Never call its own
+issues "upstream issues" — cite them as `#<number>`. Where workflow and ADR
+prose says "the fork and upstream", the fork is `Jasper-Ben/meta-cyclonedx`
+(pre-transfer publishing fork, identical-blob merge convention). "Upstream
+clones/sources" in testing docs and configuration means third-party projects
+(kas, BitBake, OE-Core, meta-yocto), not this repository's issues.
+
 ## Conventions
 
 - **Create an issue**: `gh api --method POST repos/iris-GmbH/meta-cyclonedx/issues --input -` with a JSON body (`title`, `body`, `labels`). Prefer the REST API over `gh issue create`: the GraphQL path requires credentials the iris-GmbH organization rejects (fine-grained PATs with lifetimes above 366 days), which fails the whole call.
