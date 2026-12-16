@@ -14,8 +14,8 @@
 # these coordinates (on pre-split LTS branches the layout may reference the
 # combined poky repository instead).
 #
-# Run via the container wrapper (the kas tool is pinned as a tag-pinned
-# submodule under tools/kas; see docs/testing.md):
+# Run via the container wrapper (the kas release pinned in the
+# repository's kas-version.txt is fetched on demand; see docs/testing.md):
 #
 #   pytest -m integration
 

@@ -3,8 +3,9 @@
 # Builds the acceptance runner image (runner-image/Dockerfile) on demand
 # and publishes it into *this* repository's own container package
 # namespace, tagged <kas-tag>-<runner-version>. Dispatch-only: the image
-# changes exactly when the kas submodule pin or the runner version
-# argument changes, which are tracked edits reviewed on their own.
+# changes exactly when the kas release pin (kas-version.txt at the
+# repository root) or the runner version argument changes, which are
+# tracked edits reviewed on their own.
 #
 # The same file runs identically on the fork and upstream — every
 # reference is same-origin, so merging it anywhere is a non-event.
@@ -23,12 +24,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          submodules: true
           fetch-depth: 0
       - name: Resolve the image reference
         id: image
         run: |
-          kas_tag="$(git -C tools/kas describe --tags --exact-match)"
+          kas_tag="$(cat kas-version.txt)"
           runner_version="$(sed -n 's/^ARG RUNNER_VERSION=\([^[:space:]]*\).*/\1/p' \
             .github/runner-image/Dockerfile)"
           echo "kas_tag=${kas_tag#v}" >> "$GITHUB_OUTPUT"
