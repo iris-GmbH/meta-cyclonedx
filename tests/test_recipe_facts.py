@@ -4,6 +4,8 @@ recipe; assertions target the fact content, not helper plumbing."""
 
 import re
 
+import pytest
+
 import meta_cyclonedx
 
 from helpers import PLACEHOLDER
@@ -66,15 +68,45 @@ def test_patched_status_becomes_resolved_statement():
     assert statement["source"]["name"] == "NVD"
 
 
-def test_ignored_status_becomes_not_affected_with_justification():
+def test_version_outside_affected_range_has_a_justification():
     statements = []
     meta_cyclonedx.add_status_vex_statement(
-        ("CVE-2025-1", "Ignored", "Discarded reason", "upstream not affected"),
+        ("CVE-2025-52886", "Patched", "version-not-in-range", ""),
         statements, "ref-x", "myrecipe", PLACEHOLDER, add_timestamps=False)
 
     [statement] = statements
     assert statement["analysis"]["state"] == "not_affected"
-    assert "JUSTIFICATION: upstream not affected" in statement["analysis"]["detail"]
+    assert statement["analysis"]["justification"] == "code_not_present"
+
+
+@pytest.mark.parametrize("status", [
+    "ignored", "cpe-incorrect", "disputed", "upstream-wontfix", "custom-ignore", "",
+])
+def test_unmapped_ignore_leaves_the_justification_unspecified(status):
+    statements = []
+    meta_cyclonedx.add_status_vex_statement(
+        ("CVE-2025-1", "Ignored", status, "maintainer exclusion"),
+        statements, "ref-x", "myrecipe", PLACEHOLDER, add_timestamps=False)
+
+    [statement] = statements
+    assert statement["analysis"]["state"] == "not_affected"
+    assert "justification" not in statement["analysis"]
+    assert "JUSTIFICATION: maintainer exclusion" in statement["analysis"]["detail"]
+
+
+@pytest.mark.parametrize("status,expected_justification", [
+    ("not-applicable-config", "requires_configuration"),
+    ("not-applicable-platform", "requires_environment"),
+])
+def test_status_specific_keyword_maps_to_a_justification(status, expected_justification):
+    statements = []
+    meta_cyclonedx.add_status_vex_statement(
+        ("CVE-2025-10", "Ignored", status, "reason"), statements,
+        "ref-x", "myrecipe", PLACEHOLDER, add_timestamps=False)
+
+    [statement] = statements
+    assert statement["analysis"]["state"] == "not_affected"
+    assert statement["analysis"]["justification"] == expected_justification
 
 
 def test_irrelevant_status_produces_no_statement():
