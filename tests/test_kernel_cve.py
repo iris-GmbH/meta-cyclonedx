@@ -353,9 +353,11 @@ def test_checked_vex_uses_kernel_cpe_aliases_after_render_dedup(kernel, adapter,
         "CYCLONEDX_VEX_ADD_KERNEL_CVE": "1",
         "CYCLONEDX_IMAGEDATA": str(staged), "SSTATE_PKGARCH": "arch", "PN": "test-image",
         "SSTATE_ARCHS": "arch", "CYCLONEDX_EXPORT_VEX": "image.vex.json",
+        "CYCLONEDX_EXPORT_VEX_LINK": "current.vex.json",
         "CYCLONEDX_VEX_EXPORT_WORKDIR": str(tmp_path / "deploy"),
         "CYCLONEDX_VEX_IMAGEDATA_WORKDIR": str(checked),
     })
+    adapter.bb.data.inherits_class.side_effect = lambda name, d: name == "image"
     adapter.bb.utils.mkdirhier.side_effect = lambda path: Path(path).mkdir(parents=True, exist_ok=True)
     namespace = adapter.namespace
     namespace.update(
@@ -366,11 +368,12 @@ def test_checked_vex_uses_kernel_cpe_aliases_after_render_dedup(kernel, adapter,
     for name, document_data in (("bom.json", sbom), ("base-vex.json", vex),
                                 ("kernel-cve-facts.json", {"linux-test": fragments["linux-test"]["kernel_cve"]})):
         (imagedata / name).write_text(json.dumps(document_data))
-    for name in ("write_cyclonedx_final_data", "deploy_cyclonedx_document", "resolve_extra_image_data_dirs"):
+    for name in ("write_cyclonedx_final_data", "deploy_cyclonedx_document",
+                 "resolve_extra_image_data_dirs", "deploy_cyclonedx_image_vex"):
         class_function(name, namespace)
-    class_function("deploy_cyclonedx_image_vex", namespace)(adapter.datastore)
+    class_function("do_deploy_cyclonedx", namespace)(adapter.datastore)
 
-    assessed = json.loads((checked / "vex.json").read_text())["vulnerabilities"]
+    assessed = json.loads((tmp_path / "deploy/current.vex.json").read_text())["vulnerabilities"]
     assert assessed[0] == vex["vulnerabilities"][0]
     assert [(entry["id"], entry["analysis"]["state"], entry["affects"]) for entry in assessed] == [
         (cve_id, "resolved", [{"ref": prefix + "canonical-ref"}]),
@@ -378,6 +381,7 @@ def test_checked_vex_uses_kernel_cpe_aliases_after_render_dedup(kernel, adapter,
         (uncovered_id, "not_affected", [{"ref": prefix + "alias-ref"},
                                        {"ref": prefix + "canonical-ref"}]),
     ]
+    assert assessed[-1]["analysis"]["justification"] == "code_not_present"
 
 
 @pytest.mark.parametrize("tree", ["source", "build"])
