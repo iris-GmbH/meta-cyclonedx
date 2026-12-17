@@ -189,6 +189,10 @@ def affected_c_files(record, uncompiled):
             extra = adp["affected"]
             if not isinstance(extra, list) or not extra:
                 return None
+            # A supplier ADP lists the supplier's own products that embed Linux; it says nothing about kernel files.
+            if adp.get("x_adpType") == "supplier":
+                extra = [entry for entry in extra if not isinstance(entry, dict)
+                         or (entry.get("vendor"), entry.get("product")) == ("Linux", "Linux")]
             entries = entries + extra
     files = set()
     for entry in entries:
