@@ -267,6 +267,15 @@ def normalize_cve_id(cve_id):
     return cve_id
 
 
+# Justifications the CVE_STATUS keyword states outright; every other ignored
+# keyword keeps the justification unspecified, see ADR-0016.
+STATUS_VEX_JUSTIFICATIONS = {
+    "not-applicable-config": "requires_configuration",
+    "not-applicable-platform": "requires_environment",
+    "version-not-in-range": "code_not_present",
+}
+
+
 def add_status_vex_statement(cve, cves, bom_ref, recipe, placeholder,
                              add_timestamps, log=None):
     """
@@ -275,6 +284,7 @@ def add_status_vex_statement(cve, cves, bom_ref, recipe, placeholder,
     multiple aliases of the same recipe) as required by the VEX document
     model. The "affects" reference embeds the SBOM serial placeholder, to be
     resolved at render time.
+    Statuses that do not state a justification keep it unspecified.
     """
     cve_id, abbrev_status, status, justification = cve
 
@@ -284,7 +294,7 @@ def add_status_vex_statement(cve, cves, bom_ref, recipe, placeholder,
     # See https://docs.yoctoproject.org/singleindex.html#term-CVE_CHECK_STATUSMAP for possible statuses.
     if abbrev_status == "Patched":
         _log(log, 2, f"Found patch for {normalized_cve_id} in {recipe}")
-        vex_state = "resolved"
+        vex_state = "not_affected" if status == "version-not-in-range" else "resolved"
     elif abbrev_status == "Ignored":
         _log(log, 2, f"Found ignore statement for {normalized_cve_id} in {recipe}")
         vex_state = "not_affected"
@@ -318,8 +328,9 @@ def add_status_vex_statement(cve, cves, bom_ref, recipe, placeholder,
     analysis = {
         "detail": detail_string
     }
-    if vex_state:
-        analysis["state"] = vex_state
+    analysis["state"] = vex_state
+    if vex_state == "not_affected" and status in STATUS_VEX_JUSTIFICATIONS:
+        analysis["justification"] = STATUS_VEX_JUSTIFICATIONS[status]
 
     # Add timestamps when enabled
     # This provides better tracking of when vulnerabilities were identified and updated
@@ -874,14 +885,15 @@ def _sbom_cve_check_analysis(issue, include_unpatched, unpatched_state):
         analysis = {"state": "not_affected" if kind == "version-not-in-range" else "resolved"}
     elif status == "Ignored":
         analysis = {"state": "not_affected"}
-        if kind == "not-applicable-config":
-            analysis["justification"] = "code_not_present"
     elif status == "Unpatched" and include_unpatched:
         analysis = {}
         if unpatched_state:
             analysis["state"] = unpatched_state
     else:
         return None
+
+    if analysis.get("state") == "not_affected" and kind in STATUS_VEX_JUSTIFICATIONS:
+        analysis["justification"] = STATUS_VEX_JUSTIFICATIONS[kind]
 
     analysis["detail"] = f"STATE: {detail}\n"
     if issue.get("description"):

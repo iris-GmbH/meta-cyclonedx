@@ -397,6 +397,23 @@ timestamps when using CycloneDX 1.6 or 1.7. To generate minimal VEX documents wi
 CYCLONEDX_ADD_VULN_TIMESTAMPS = "1"
 ```
 
+### CVE_STATUS in VEX
+
+Recipe `CVE_STATUS` keywords can state why an advisory does not affect a component:
+
+| `CVE_STATUS` keyword | VEX state | `analysis.justification` |
+| -------------------- | --------- | ------------------------ |
+| `not-applicable-config` | `not_affected` | `requires_configuration` |
+| `not-applicable-platform` | `not_affected` | `requires_environment` |
+| `version-not-in-range` | `not_affected` | `code_not_present` |
+| `ignored`, `cpe-incorrect`, `disputed`, `upstream-wontfix`, or a custom ignored keyword | `not_affected` | omitted |
+| `patched`, `backported-patch`, `cpe-stable-backport`, `fixed-version`, or a patch file | `resolved` | omitted |
+
+The keyword and any supplied reason remain in `analysis.detail`. An ignore
+without a more specific keyword does not establish that the affected code is
+absent. DependencyTrack uses the state, not the justification, for suppression.
+See the [VEX justification decision](docs/adr/0016-justify-not-affected-vex-statements.md).
+
 ### Kernel CVE Filtering
 
 This option compares the affected C source files named in a kernel CVE record

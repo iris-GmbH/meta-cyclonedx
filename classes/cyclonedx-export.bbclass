@@ -172,6 +172,9 @@ def _cyclonedx_log(level, message):
 # This is because we rely on the `check_cves` function from that class to query the NVD.
 inherit_defer ${@ "cve-check" if d.getVar("CYCLONEDX_INCLUDE_UNPATCHED_VULNS") == "1" else ""}
 
+# Scarthgap's OE-Core status map does not define this recipe exemption.
+CVE_CHECK_STATUSMAP[version-not-in-range] ?= "Patched"
+
 # resolve CVE_CHECK_IGNORE and CVE_STATUS_GROUPS,
 # taken from https://git.yoctoproject.org/poky/commit/meta/classes/cve-check.bbclass?id=be9883a92bad0fe4c1e9c7302c93dea4ac680f8c
 # SPDX-License-Identifier: MIT
