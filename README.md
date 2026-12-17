@@ -467,12 +467,30 @@ updates them on every build unless their revisions are pinned.
 The results of each recipe are added to its components, matched by CPE, as
 follows. Statements the VEX already has for a CVE and component are kept.
 
-| sbom-cve-check status                    | VEX state                                                                                                         |
-| ---------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
-| `Patched`, outside the affected versions | `not_affected`                                                                                                    |
-| `Patched`, otherwise                     | `resolved`                                                                                                        |
-| `Ignored`                                | `not_affected` (`code_not_present` for sources not compiled)                                                      |
-| `Unpatched`                              | only with `CYCLONEDX_INCLUDE_UNPATCHED_VULNS = "1"`, with `CYCLONEDX_UNPATCHED_VULNS_STATE` (default `in_triage`) |
+| CVE status / keyword | VEX state | `analysis.justification` by default |
+| -------------------- | --------- | ------------------------ |
+| `Ignored` / `not-applicable-config` | `not_affected` | `requires_configuration` |
+| `Ignored` / `not-applicable-platform` | `not_affected` | `requires_environment` |
+| `Ignored` / `ignored`, `cpe-incorrect`, `disputed`, `upstream-wontfix` | `not_affected` | omitted |
+| `Ignored` / custom or unspecified keyword | `not_affected` | omitted |
+| `Patched` / `version-not-in-range` | `not_affected` | `code_not_present` |
+| `Patched` / `patched`, `backported-patch`, `cpe-stable-backport`, `fixed-version`, `fix-file-included` | `resolved` | omitted |
+| `Unpatched` / `unpatched`, `vulnerable-investigating`, `version-in-range` | report merge only, with `CYCLONEDX_INCLUDE_UNPATCHED_VULNS = "1"`; uses `CYCLONEDX_UNPATCHED_VULNS_STATE` (default `in_triage`) | status-specific mapping, if any, when the configured state is `not_affected`; otherwise omitted |
+| `Unknown` / `unknown` | not exported | omitted |
+
+Recipe `CVE_STATUS` statements and merged report issues use the same
+status-specific justification mappings. A keyword that states no reason of its
+own leaves the justification unspecified, so the field is omitted, not emitted
+as an empty string or `null`: a bare `ignored` covers disputed advisories,
+wrong CPEs and accepted risk alike, and none of them shows that the vulnerable
+code is absent from the binary. DependencyTrack computes suppression from the
+state alone, so the omission costs nothing there. The existing VEX state and
+any supplied free-text reason in `analysis.detail` are preserved. See
+[ADR-0016](docs/adr/0016-justify-not-affected-vex-statements.md) for the
+decision.
+
+The kernel compiled-source filter separately uses `code_not_present` when
+the affected files were not compiled.
 
 The merged VEX is written after `do_sbom_cve_check` to
 `CYCLONEDX_EXPORT_SBOM_CVE_CHECK_VEX` (default
