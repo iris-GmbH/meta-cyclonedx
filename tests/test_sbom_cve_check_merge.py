@@ -1,5 +1,7 @@
 """sbom-cve-check report mapping onto an existing VEX document."""
 
+import pytest
+
 import meta_cyclonedx
 
 from helpers import TIMESTAMP, default_config, document, fragment, pkg
@@ -34,10 +36,45 @@ def test_ignored_issue_attaches_to_cpe_matched_component():
     assert added == 1
     statement = vex["vulnerabilities"][0]
     assert statement["analysis"]["state"] == "not_affected"
-    assert statement["analysis"]["justification"] == "code_not_present"
+    assert statement["analysis"]["justification"] == "requires_configuration"
     assert "JUSTIFICATION: config disabled" in statement["analysis"]["detail"]
     prefix = f"urn:cdx:{sbom['serialNumber'].split(':')[-1]}/1#"
     assert statement["affects"] == [{"ref": prefix + "ref-o"}]
+
+
+@pytest.mark.parametrize("status", [
+    "ignored", "cpe-incorrect", "disputed", "upstream-wontfix", "custom-ignore", "",
+])
+def test_unmapped_ignore_leaves_the_justification_unspecified(status):
+    sbom = sbom_with([pkg("openssl", "3.2", "ref-o", cpe=CPE_A)])
+    vex = {"vulnerabilities": []}
+    meta_cyclonedx.merge_sbom_cve_check(
+        sbom, vex,
+        report([{"name": "openssl", "cpes": [CPE_A],
+                 "issue": [{"id": "CVE-2024-1", "status": "Ignored",
+                            "detail": f"{status}: maintainer assessment",
+                            "description": "maintainer exclusion"}]}]),
+        base_config())
+
+    [statement] = vex["vulnerabilities"]
+    assert statement["analysis"]["state"] == "not_affected"
+    assert "justification" not in statement["analysis"]
+    assert "JUSTIFICATION: maintainer exclusion" in statement["analysis"]["detail"]
+
+
+def test_platform_keyword_maps_to_a_justification():
+    sbom = sbom_with([pkg("openssl", "3.2", "ref-o", cpe=CPE_A)])
+    vex = {"vulnerabilities": []}
+    meta_cyclonedx.merge_sbom_cve_check(
+        sbom, vex,
+        report([{"name": "openssl", "cpes": [CPE_A],
+                 "issue": [{"id": "CVE-2024-1", "status": "Ignored",
+                            "detail": "not-applicable-platform: maintainer assessment"}]}]),
+        base_config())
+
+    [statement] = vex["vulnerabilities"]
+    assert statement["analysis"]["state"] == "not_affected"
+    assert statement["analysis"]["justification"] == "requires_environment"
 
 
 def test_issues_fall_back_to_the_recipe_purl_without_cpe_match():
@@ -106,6 +143,7 @@ def test_patched_version_not_in_range_is_not_affected():
         base_config())
 
     assert vex["vulnerabilities"][0]["analysis"]["state"] == "not_affected"
+    assert vex["vulnerabilities"][0]["analysis"]["justification"] == "code_not_present"
 
 
 def test_unpatched_requires_opt_in_and_configured_state():
@@ -122,6 +160,21 @@ def test_unpatched_requires_opt_in_and_configured_state():
         base_config(include_unpatched_vulns=True, unpatched_vulns_state="in_triage"))
     assert added == 1
     assert vex["vulnerabilities"][0]["analysis"]["state"] == "in_triage"
+
+
+def test_configured_unpatched_not_affected_keeps_the_justification_unspecified():
+    sbom = sbom_with([pkg("busybox", "1.36", "ref-b")])
+    vex = {"vulnerabilities": []}
+    meta_cyclonedx.merge_sbom_cve_check(
+        sbom, vex,
+        report([{"name": "busybox", "cpes": [],
+                 "issue": [{"id": "CVE-2024-4", "status": "Unpatched",
+                            "detail": "pending"}]}]),
+        base_config(include_unpatched_vulns=True, unpatched_vulns_state="not_affected"))
+
+    [statement] = vex["vulnerabilities"]
+    assert statement["analysis"]["state"] == "not_affected"
+    assert "justification" not in statement["analysis"]
 
 
 def test_already_covered_references_are_not_restated():
