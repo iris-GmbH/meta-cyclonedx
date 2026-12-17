@@ -1,20 +1,21 @@
 # SPDX-License-Identifier: MIT
 """Kernel exclusions: ambiguous or incomplete evidence must retain the CVE."""
 
-import copy
 import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
-import textwrap
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
 import meta_cyclonedx
-from meta_cyclonedx_kernel import SourcePaths, find_exclusions
+from helpers import default_facts, fragment, pkg, render_docs, vuln
+from meta_cyclonedx_kernel import (SourcePaths, compiled_source_paths, find_exclusions,
+                                   kernel_source_snapshot, uncompiled_c_files)
 
 
 @pytest.fixture
@@ -58,9 +59,13 @@ def save(kernel, cve_id, data):
 
 
 def exclusions(kernel, protected=(), version="6.6.1+git123"):
-    return find_exclusions(kernel.db, kernel.compiled, kernel.mapper, version,
-                           kernel.matcher, protected,
-                           log=lambda *entry: kernel.logs.append(entry))
+    log = lambda *entry: kernel.logs.append(entry)
+    compiled = compiled_source_paths(kernel.compiled, kernel.mapper, log)
+    if not compiled:
+        return {}
+    _, candidates = kernel_source_snapshot(kernel.mapper)
+    uncompiled = uncompiled_c_files(compiled, kernel.mapper, candidates)
+    return find_exclusions(kernel.db, uncompiled, version, kernel.matcher, protected, log)
 
 
 def test_present_absent_and_multiple_c_files(kernel):
@@ -207,12 +212,19 @@ def test_invalid_version_retains_assessments(kernel):
 def class_function(name, namespace):
     """Execute the production BitBake adapter without requiring BitBake."""
     path = Path(__file__).resolve().parents[1] / "classes/cyclonedx-export.bbclass"
-    lines = path.read_text().splitlines(keepends=True)
-    start = next(i for i, line in enumerate(lines) if line.startswith(f"def {name}("))
-    end = start + 1
-    while end < len(lines) and (not lines[end].strip() or lines[end][0].isspace()):
-        end += 1
-    exec(compile("".join(lines[start:end]), str(path), "exec"), namespace)
+    source = path.read_text()
+    task = f"python {name}() {{\n"
+    if task in source:
+        body = source.split(task, 1)[1].split("\n}", 1)[0]
+        code = f"def {name}(d):\n{body}\n"
+    else:
+        lines = source.splitlines(keepends=True)
+        start = next(i for i, line in enumerate(lines) if line.startswith(f"def {name}("))
+        end = start + 1
+        while end < len(lines) and (not lines[end].strip() or lines[end][0].isspace()):
+            end += 1
+        code = "".join(lines[start:end])
+    exec(compile(code, str(path), "exec"), namespace)
     return namespace[name]
 
 
@@ -220,46 +232,6 @@ def test_provider_detection_includes_default_kernel_but_not_modules():
     detect = class_function("cyclonedx_is_kernel", {})
     assert detect(Mock(getVar=lambda name: "linux-test virtual/kernel"))
     assert not detect(Mock(getVar=lambda name: "kernel-module-foo"))
-
-
-@pytest.mark.parametrize("enabled,provides", [("0", "virtual/kernel"),
-                                             ("1", "kernel-module-foo")])
-def test_disabled_or_non_kernel_filter_has_no_database_dependency(enabled, provides):
-    namespace = {"os": os, "bb": Mock()}
-    class_function("cyclonedx_is_kernel", namespace)
-    configure = class_function("configure_kernel_cve_filter", namespace)
-    values = {"CYCLONEDX_VEX_ADD_KERNEL_CVE": enabled, "PROVIDES": provides}
-    d = Mock(getVar=values.get)
-    configure(d)
-    d.appendVarFlag.assert_not_called()
-    namespace["bb"].fatal.assert_not_called()
-
-
-def test_enabled_filter_requires_helper_and_only_depends_at_assessment(tmp_path):
-    def fatal(message):
-        raise RuntimeError(message)
-
-    namespace = {"os": os, "bb": Mock()}
-    namespace["bb"].fatal.side_effect = fatal
-    class_function("cyclonedx_is_kernel", namespace)
-    configure = class_function("configure_kernel_cve_filter", namespace)
-    values = {"CYCLONEDX_VEX_ADD_KERNEL_CVE": "1", "PROVIDES": "virtual/kernel",
-              "COREBASE": str(tmp_path), "CYCLONEDX_LAYERDIR": "/layer"}
-    d = Mock(getVar=values.get)
-    with pytest.raises(RuntimeError, match="requires an OE-Core revision"):
-        configure(d)
-    d.appendVarFlag.assert_not_called()
-    script = tmp_path / "scripts/contrib/improve_kernel_cve_report.py"
-    script.parent.mkdir(parents=True)
-    script.touch()
-    configure(d)
-    flags = {}
-    for task, flag, value in (call.args for call in d.appendVarFlag.call_args_list):
-        assert task == "do_populate_cyclonedx"
-        flags.setdefault(flag, set()).update(value.split())
-    assert flags["file-checksums"] >= {f"{script}:True", "/layer/lib/meta_cyclonedx_kernel.py:True"}
-    assert flags["depends"] == {"cyclonedx-cvelist-native:do_populate_sysroot"}
-    d.appendVar.assert_not_called()  # No recipe-wide DEPENDS edge.
 
 
 def test_recipe_collection_protects_patches_and_explicit_unpatched_ids(monkeypatch):
@@ -279,17 +251,17 @@ def test_recipe_collection_protects_patches_and_explicit_unpatched_ids(monkeypat
         "os": os, "bb": Mock(), "_cyclonedx_log": lambda *args: None,
         "_cyclonedx_renderer": lambda d: meta_cyclonedx,
         "get_custom_properties": lambda d: None, "get_recipe_dependencies": lambda d: [],
-        "add_kernel_cve_exclusions": Mock(), "write_json": Mock(),
+        "collect_kernel_cve_facts": lambda d, version, packages, protected: {
+            "protected_ids": sorted(protected)
+        },
+        "write_json": Mock(),
     }
     class_function("cyclonedx_is_kernel", namespace)
-    path = Path(__file__).resolve().parents[1] / "classes/cyclonedx-export.bbclass"
-    text = path.read_text().split("python do_populate_cyclonedx() {\n", 1)[1].split("\n}", 1)[0]
-    exec("def collect(d):\n" + textwrap.indent(textwrap.dedent(text), "    "), namespace)
-    namespace["collect"](d)
-    args = namespace["add_kernel_cve_exclusions"].call_args.args
-    assert args[4] == {"CVE-2026-0001", "CVE-2026-0002", "CVE-2026-0003"}
-    assert len(args[2]) == 2  # Both vulnerability-correlation aliases.
-    cves = namespace["write_json"].call_args.args[1]["cves"]
+    class_function("do_populate_cyclonedx", namespace)(d)
+    fragment = namespace["write_json"].call_args.args[1]
+    assert fragment["kernel_cve"]["protected_ids"] == [
+        "CVE-2026-0001", "CVE-2026-0002", "CVE-2026-0003"]
+    cves = fragment["cves"]
     assert len(cves) == 1
     assert cves[0]["id"] == "CVE-2026-0001"
     assert len(cves[0]["affects"]) == 2
@@ -298,7 +270,7 @@ def test_recipe_collection_protects_patches_and_explicit_unpatched_ids(monkeypat
 @pytest.fixture
 def adapter(kernel, tmp_path, monkeypatch):
     # Stub only the version API at the OE boundary; run the production filter,
-    # adapter and renderer, including dynamically loading the source module.
+    # and both adapter stages, including dynamically loading the source module.
     corebase = tmp_path / "core"
     contrib = corebase / "scripts/contrib"
     contrib.mkdir(parents=True)
@@ -309,7 +281,6 @@ def adapter(kernel, tmp_path, monkeypatch):
         "COREBASE": str(corebase), "CYCLONEDX_LAYERDIR": str(Path(__file__).resolve().parents[1]),
         "S": str(kernel.source), "B": str(kernel.build), "BP": "linux-test-6.6.1",
         "KERNEL_SRC_PATH": "/usr/src/kernel", "CYCLONEDX_KERNEL_CVE_DB_DIR": str(kernel.db),
-        "CYCLONEDX_SBOM_SERIAL_PLACEHOLDER": "<SBOM_SERIAL>",
     }
     oe = ModuleType("oe")
     oe.package = ModuleType("oe.package")
@@ -324,41 +295,107 @@ def adapter(kernel, tmp_path, monkeypatch):
 
     bb.fatal.side_effect = fatal
     namespace = {"os": os, "bb": bb,
-                 "_cyclonedx_log": lambda *entry: kernel.logs.append(entry),
-                 "_cyclonedx_renderer": lambda d: meta_cyclonedx}
+                 "_cyclonedx_log": lambda *entry: kernel.logs.append(entry)}
+    class_function("load_kernel_cve_module", namespace)
     class_function("kernel_cve_filter_prerequisite_error", namespace)
     class_function("get_kernel_compiled_sources", namespace)
-    add = class_function("add_kernel_cve_exclusions", namespace)
+    collect = class_function("collect_kernel_cve_facts", namespace)
+    match = class_function("cyclonedx_kernel_not_affected", namespace)
     d = Mock(getVar=values.get)
 
-    def assess(cves=None, packages=None, protected=()):
-        cves = [] if cves is None else cves
-        packages = [{"bom-ref": "kernel"}] if packages is None else packages
-        add(d, "6.6.1", packages, cves, set(protected))
-        return cves
+    def collect_facts(protected=(), packages=()):
+        return collect(d, "6.6.1", packages, protected)
 
-    return SimpleNamespace(assess=assess, values=values, bb=bb, reader=reader,
+    def assess():
+        facts = collect_facts()
+        return list(match(d, facts)) if facts else []
+
+    return SimpleNamespace(assess=assess, collect=collect_facts, match=lambda facts: match(d, facts),
+                           values=values, bb=bb, reader=reader, namespace=namespace, datastore=d,
                            script=contrib / "improve_kernel_cve_report.py")
 
 
-def test_adapter_preserves_existing_statements_and_all_component_references(kernel, adapter):
-    existing_id, _ = record(kernel, 1)
-    unpatched_id, _ = record(kernel, 2)
-    new_id, _ = record(kernel, 3)
-    original = {"id": existing_id, "analysis": {"state": "resolved"}}
-    cves = [copy.deepcopy(original)]
-    packages = [{"bom-ref": "kernel"}, {"bom-ref": "alias"}, {"bom-ref": "kernel"}]
-    adapter.assess(cves=cves, packages=packages, protected={unpatched_id})
-    assert cves[0] == original
-    assert [cve["id"] for cve in cves] == [existing_id, new_id]
-    assert cves[1]["analysis"]["state"] == "not_affected"
-    assert cves[1]["analysis"]["justification"] == "code_not_present"
-    assert cves[1]["affects"] == [
-        {"ref": "urn:cdx:<SBOM_SERIAL>/1#kernel"},
-        {"ref": "urn:cdx:<SBOM_SERIAL>/1#alias"},
+def test_image_assesses_new_database_with_retained_kernel_trees(kernel, adapter):
+    protected_id, _ = record(kernel, 1)
+    eligible_id, _ = record(kernel, 2)
+    record(kernel, 3, files=["drivers/present.c"])
+    facts = json.loads(json.dumps(adapter.collect(protected={protected_id})))
+    assert "uncompiled_sources" not in facts
+    assert set(adapter.match(facts)) == {eligible_id}
+    new_id, _ = record(kernel, 4)
+    assert set(adapter.match(facts)) == {eligible_id, new_id}
+    adapter.reader.assert_called_once()
+
+
+def test_checked_vex_uses_kernel_cpe_aliases_after_render_dedup(kernel, adapter, tmp_path):
+    cve_id, _ = record(kernel)
+    uncovered_id, _ = record(kernel, 2)
+    primary = pkg("linux", "6.6.1", "discarded-ref", purl="pkg:generic/linux@6.6.1")
+    alias = pkg("linux-kernel", "6.6.1", "alias-ref", purl="pkg:github/example/linux@6.6.1")
+    winner = pkg("linux", "6.6.1", "canonical-ref", purl="pkg:generic/linux-fork@6.6.1")
+    unrelated = pkg("tools", "6.6.1", "tools-ref", purl="pkg:yocto/core/linux-test@6.6.1")
+    extra = {**alias, "bom-ref": "extra-ref"}
+    fragments = {
+        "a-winner": fragment([winner], cves=[vuln(cve_id, "canonical-ref")]),
+        "linux-test": fragment([primary, alias], kernel_cve=adapter.collect(packages=[primary, alias])),
+        "tools": fragment([unrelated], extra_components=[extra]),
+    }
+    sbom, vex, _ = render_docs(default_facts(fragments=fragments))
+    serial = sbom["serialNumber"].removeprefix("urn:uuid:")
+    prefix = f"urn:cdx:{serial}/1#"
+
+    staged = tmp_path / "image-data"
+    imagedata = staged / "arch" / "test-image"
+    checked = tmp_path / "checked"
+    imagedata.mkdir(parents=True)
+    checked.mkdir()
+    adapter.values.update({
+        "CYCLONEDX_VEX_ADD_KERNEL_CVE": "1",
+        "CYCLONEDX_IMAGEDATA": str(staged), "SSTATE_PKGARCH": "arch", "PN": "test-image",
+        "SSTATE_ARCHS": "arch", "CYCLONEDX_EXPORT_VEX": "image.vex.json",
+        "CYCLONEDX_VEX_EXPORT_WORKDIR": str(tmp_path / "deploy"),
+        "CYCLONEDX_VEX_IMAGEDATA_WORKDIR": str(checked),
+    })
+    adapter.bb.utils.mkdirhier.side_effect = lambda path: Path(path).mkdir(parents=True, exist_ok=True)
+    namespace = adapter.namespace
+    namespace.update(
+        _cyclonedx_renderer=lambda d: meta_cyclonedx,
+        read_json=lambda path: json.loads(Path(path).read_text()),
+        write_json=lambda path, value: Path(path).write_text(json.dumps(value)),
+    )
+    for name, document_data in (("bom.json", sbom), ("base-vex.json", vex),
+                                ("kernel-cve-facts.json", {"linux-test": fragments["linux-test"]["kernel_cve"]})):
+        (imagedata / name).write_text(json.dumps(document_data))
+    for name in ("write_cyclonedx_final_data", "deploy_cyclonedx_document", "resolve_extra_image_data_dirs"):
+        class_function(name, namespace)
+    class_function("deploy_cyclonedx_image_vex", namespace)(adapter.datastore)
+
+    assessed = json.loads((checked / "vex.json").read_text())["vulnerabilities"]
+    assert assessed[0] == vex["vulnerabilities"][0]
+    assert [(entry["id"], entry["analysis"]["state"], entry["affects"]) for entry in assessed] == [
+        (cve_id, "resolved", [{"ref": prefix + "canonical-ref"}]),
+        (cve_id, "not_affected", [{"ref": prefix + "alias-ref"}]),
+        (uncovered_id, "not_affected", [{"ref": prefix + "alias-ref"},
+                                       {"ref": prefix + "canonical-ref"}]),
     ]
-    adapter.assess(cves=cves, packages=packages, protected={unpatched_id})
-    assert len(cves) == 2
+
+
+@pytest.mark.parametrize("tree", ["source", "build"])
+def test_missing_kernel_tree_disables_automatic_exclusions(kernel, adapter, tree):
+    record(kernel)
+    facts = adapter.collect()
+    shutil.rmtree(getattr(kernel, tree))
+    assert adapter.match(facts) == {}
+    assert "retain the original kernel source and build trees" in adapter.bb.warn.call_args.args[0]
+
+
+@pytest.mark.parametrize("tree,filename", [("source", "drivers/absent.c"), ("build", ".config")])
+def test_changed_kernel_tree_disables_automatic_exclusions(kernel, adapter, tree, filename):
+    record(kernel)
+    facts = adapter.collect()
+    (getattr(kernel, tree) / filename).write_text("replacement\n")
+    assert adapter.match(facts) == {}
+    assert "differs from the one used for this image" in adapter.bb.warn.call_args.args[0]
 
 
 @pytest.mark.parametrize("setting,value,config,diagnostic", [
@@ -376,9 +413,8 @@ def test_bad_prerequisites_warn_and_preserve_assessments(kernel, adapter, settin
         config_path.unlink()
     else:
         config_path.write_text(config)
-    cve_id, _ = record(kernel)
-    original = [{"id": cve_id, "analysis": {"state": "in_triage"}}]
-    assert adapter.assess(cves=copy.deepcopy(original)) == original
+    record(kernel)
+    assert adapter.assess() == []
     assert diagnostic in adapter.bb.warn.call_args.args[0]
     assert "leaving CVE assessments unchanged" in adapter.bb.warn.call_args.args[0]
     adapter.reader.assert_not_called()
@@ -447,7 +483,7 @@ def test_known_sysroot_header_does_not_disable_kernel_exclusions(kernel, adapter
     adapter.values['RECIPE_SYSROOT_NATIVE'] = str(sysroot)
     adapter.reader.return_value['boot/vmlinux-6.6.1'].append('/usr/lib/gcc/include/arm_neon.h')
     cve_id, _ = record(kernel)
-    assert [cve['id'] for cve in adapter.assess()] == [cve_id]
+    assert adapter.assess() == [cve_id]
     assert kernel.logs == []
 
 

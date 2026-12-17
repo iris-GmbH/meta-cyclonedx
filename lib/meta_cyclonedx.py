@@ -39,7 +39,9 @@ fragments             per-recipe normalized facts, keyed by recipe name, in
                       the on-disk partial-SBOM format written by
                       do_populate_cyclonedx: "pkgs", "cves", "dependencies",
                       "bom_ref_dedup_map", "extra_components",
-                      "extra_dependencies", "extra_roots"
+                      "extra_dependencies", "extra_roots"; the kernel recipe
+                      also carries "kernel_cve" for the image-level kernel
+                      CVE filtering, which the renderer ignores
 runtime_recipes       recipe names whose components are "required"
 image_install_recipes recipe names installed by image author intent; their
                       components hang directly off the graph root
@@ -695,6 +697,34 @@ def render(facts):
     vex["vulnerabilities"].sort(key=lambda v: v["id"])
 
     return {"sbom": sbom, "vex": vex}
+
+
+def merge_kernel_cves(sbom, vex, kernel_refs, not_affected, log=None):
+    """
+    Add not_affected statements for kernel CVEs whose affected files were
+    never compiled to the VEX of a rendered SBOM.
+
+    kernel_refs is an iterable of kernel component bom-refs from the final
+    SBOM; not_affected maps CVE ids to their detail text. Pairs the VEX already
+    covers are skipped. The VEX is modified in place; returns the number of
+    added statements.
+    """
+    refs = sorted(set(kernel_refs))
+    if not refs:
+        _log(log, 1, "No SBOM components for the kernel CVE assessment")
+        return 0
+
+    serial = sbom["serialNumber"].split(":")[-1]
+    covered = {(v["id"], a["ref"]) for v in vex.get("vulnerabilities", []) for a in v.get("affects", [])}
+    added = 0
+    for cve_id in sorted(not_affected):
+        uncovered = [r for r in refs if (cve_id, f"urn:cdx:{serial}/1#{r}") not in covered]
+        if not uncovered:
+            continue
+        vex.setdefault("vulnerabilities", []).append(
+            kernel_vex_statement(cve_id, uncovered, serial, not_affected[cve_id]))
+        added += 1
+    return added
 
 
 def merge_sbom_cve_check(sbom, vex, report, config, log=None):

@@ -17,6 +17,10 @@ local_conf_header:
   kernel-cve-tests: |
     PREFERRED_PROVIDER_virtual/kernel = "linux-yocto"
     CORE_IMAGE_EXTRA_INSTALL += "kernel-module-dummy"
+    CYCLONEDX_EXTRA_RUNTIME_IMAGE_RECIPES:pn-core-image-minimal = "harness-kernel-child"
+    # The parent can only get automatic exclusions through its included image.
+    CYCLONEDX_VEX_ADD_KERNEL_CVE:pn-core-image-minimal = "0"
+    CYCLONEDX_EXPORT_VEX_LINK:pn-core-image-minimal = "current.cyclonedx.vex.json"
     # The matcher needs the configured build and source trees. On a clean
     # workspace, exercise real packaging instead of restored kernel outputs.
     RM_WORK_EXCLUDE += "linux-yocto"

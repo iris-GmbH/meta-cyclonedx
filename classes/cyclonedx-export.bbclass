@@ -120,6 +120,8 @@ CYCLONEDX_EXPORT_VEX ??= "${CYCLONEDX_EXPORT_DIR}/vex.json"
 CYCLONEDX_PNDATA_WORKDIR = "${WORKDIR}/cyclonedx"
 CYCLONEDX_PNDATA = "${TMPDIR}/cyclonedx/pn"
 CYCLONEDX_IMAGEDATA_WORKDIR = "${WORKDIR}/cyclonedx-image"
+CYCLONEDX_VEX_EXPORT_WORKDIR = "${WORKDIR}/cyclonedx-vex-export"
+CYCLONEDX_VEX_IMAGEDATA_WORKDIR = "${WORKDIR}/cyclonedx-image-vex"
 # Multiconfigs may share TMPDIR while producing different variants of one image.
 CYCLONEDX_IMAGEDATA = "${TMPDIR}/cyclonedx/image/${BB_CURRENT_MC}"
 
@@ -202,27 +204,27 @@ python () {
         bb.fatal(error)
 }
 
-python () {
-    configure_kernel_cve_filter(d)
-}
 
-def configure_kernel_cve_filter(d):
+python () {
     if d.getVar('CYCLONEDX_VEX_ADD_KERNEL_CVE') != '1':
         return
-    if not cyclonedx_is_kernel(d):
+    kernel_filter = '${CYCLONEDX_LAYERDIR}/lib/meta_cyclonedx_kernel.py'
+    if cyclonedx_is_kernel(d):
+        d.appendVarFlag('do_populate_cyclonedx', 'file-checksums', ' %s:True' % kernel_filter)
+    if not bb.data.inherits_class('image', d):
         return
     script = os.path.join(d.getVar('COREBASE'), 'scripts', 'contrib',
                           'improve_kernel_cve_report.py')
     if not os.path.isfile(script):
         bb.fatal('CYCLONEDX_VEX_ADD_KERNEL_CVE requires an OE-Core revision '
                  'containing scripts/contrib/improve_kernel_cve_report.py')
-    d.appendVarFlag('do_populate_cyclonedx', 'file-checksums',
-                   ' %s:True %s/lib/meta_cyclonedx_kernel.py:True' %
-                   (script, d.getVar('CYCLONEDX_LAYERDIR')))
-    # A task dependency stages the native data for assessment only. Putting
-    # this in DEPENDS would invalidate kernel compilation on database updates.
-    d.appendVarFlag('do_populate_cyclonedx', 'depends',
-                   ' cyclonedx-cvelist-native:do_populate_sysroot')
+    d.appendVarFlag('do_deploy_cyclonedx', 'file-checksums',
+                    ' %s:True %s:True' % (script, kernel_filter))
+    # Stage the native database for this task only, not for kernel packaging
+    # or the base SBOM.
+    d.appendVarFlag('do_deploy_cyclonedx', 'depends',
+                    ' cyclonedx-cvelist-native:do_populate_sysroot')
+}
 
 def cyclonedx_is_kernel(d):
     # PROVIDES works even when there is no explicit preferred provider. BitBake
@@ -267,24 +269,61 @@ def kernel_cve_filter_prerequisite_error(d):
         return 'disable CONFIG_DEBUG_INFO_SPLIT; separate .dwo files are not supported by this filter'
     return None
 
-def add_kernel_cve_exclusions(d, version, packages, cves, explicit_ids):
+def load_kernel_cve_module(name, path):
     import importlib.util
 
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+def collect_kernel_cve_facts(d, version, packages, protected_ids):
     problem = kernel_cve_filter_prerequisite_error(d)
     if problem:
         bb.warn('CYCLONEDX_VEX_ADD_KERNEL_CVE: %s; leaving CVE assessments unchanged' % problem)
         return
 
-    def load(name, path):
-        spec = importlib.util.spec_from_file_location(name, path)
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        return module
-
-    kernel_filter = load('meta_cyclonedx_kernel', os.path.join(
+    kernel_filter = load_kernel_cve_module('meta_cyclonedx_kernel', os.path.join(
         d.getVar('CYCLONEDX_LAYERDIR'), 'lib', 'meta_cyclonedx_kernel.py'))
     try:
-        matcher = load('improve_kernel_cve_report', os.path.join(
+        mapper = kernel_filter.SourcePaths(
+            [d.getVar('S'), d.getVar('B')], d.getVar('BP'),
+            d.getVar('KERNEL_SRC_PATH'), d.getVar('DEBUG_PREFIX_MAP') or '',
+            external_header_roots=[d.getVar('RECIPE_SYSROOT'),
+                                   d.getVar('RECIPE_SYSROOT_NATIVE')])
+        compiled = kernel_filter.compiled_source_paths(get_kernel_compiled_sources(d), mapper, _cyclonedx_log)
+        if not compiled:
+            return
+        fingerprint, _ = kernel_filter.kernel_source_snapshot(mapper)
+    except (OSError, ValueError) as error:
+        bb.warn('CYCLONEDX_VEX_ADD_KERNEL_CVE: %s; leaving CVE assessments unchanged' % error)
+        return
+    return {
+        "version": version,
+        "cpes": sorted({pkg["cpe"] for pkg in packages}),
+        "compiled_sources": sorted(compiled),
+        "protected_ids": sorted(protected_ids),
+        "source_roots": mapper.roots,
+        "tree_fingerprint": fingerprint,
+    }
+
+def cyclonedx_kernel_not_affected(d, facts):
+    kernel_filter = load_kernel_cve_module('meta_cyclonedx_kernel', os.path.join(
+        d.getVar('CYCLONEDX_LAYERDIR'), 'lib', 'meta_cyclonedx_kernel.py'))
+    try:
+        mapper = kernel_filter.SourcePaths(facts["source_roots"])
+        fingerprint, candidates = kernel_filter.kernel_source_snapshot(mapper)
+        if fingerprint != facts["tree_fingerprint"]:
+            raise ValueError('kernel source or build tree differs from the one used for this image')
+    except (OSError, ValueError) as error:
+        bb.warn('CYCLONEDX_VEX_ADD_KERNEL_CVE: retain the original kernel source and build trees (%s); '
+                'leaving CVE assessments unchanged' % error)
+        return {}
+    uncompiled = kernel_filter.uncompiled_c_files(set(facts["compiled_sources"]), mapper, candidates)
+    if not uncompiled:
+        return {}
+    try:
+        matcher = load_kernel_cve_module('improve_kernel_cve_report', os.path.join(
             d.getVar('COREBASE'), 'scripts', 'contrib', 'improve_kernel_cve_report.py'))
     except ImportError as error:
         bb.fatal('CYCLONEDX_VEX_ADD_KERNEL_CVE: cannot load OE-Core kernel matcher (%s); '
@@ -292,25 +331,8 @@ def add_kernel_cve_exclusions(d, version, packages, cves, explicit_ids):
     datadir = d.getVar('CYCLONEDX_KERNEL_CVE_DB_DIR')
     if not os.path.isdir(datadir):
         bb.fatal('CYCLONEDX_VEX_ADD_KERNEL_CVE: missing CVE database: %s' % datadir)
-    try:
-        compiled_sources = get_kernel_compiled_sources(d)
-        mapper = kernel_filter.SourcePaths(
-            [d.getVar('S'), d.getVar('B')], d.getVar('BP'),
-            d.getVar('KERNEL_SRC_PATH'), d.getVar('DEBUG_PREFIX_MAP') or '',
-            external_header_roots=[d.getVar('RECIPE_SYSROOT'),
-                                   d.getVar('RECIPE_SYSROOT_NATIVE')])
-    except (OSError, ValueError) as error:
-        bb.warn('CYCLONEDX_VEX_ADD_KERNEL_CVE: %s; leaving CVE assessments unchanged' % error)
-        return
-    exclusions = kernel_filter.find_exclusions(
-        datadir, compiled_sources, mapper, version, matcher,
-        explicit_ids | {cve['id'] for cve in cves}, log=_cyclonedx_log)
-    renderer = _cyclonedx_renderer(d)
-    refs = list(dict.fromkeys(pkg['bom-ref'] for pkg in packages))
-    for cve_id, detail in exclusions.items():
-        cves.append(renderer.kernel_vex_statement(
-            cve_id, refs, d.getVar('CYCLONEDX_SBOM_SERIAL_PLACEHOLDER'), detail))
-    bb.note('cyclonedx-export: added %d not_affected kernel CVE entries' % len(exclusions))
+    return kernel_filter.find_exclusions(
+        datadir, uncompiled, facts["version"], matcher, facts["protected_ids"], log=_cyclonedx_log)
 
 python do_populate_cyclonedx() {
     """
@@ -534,17 +556,16 @@ python do_populate_cyclonedx() {
     if extra_roots:
         pn_list["extra_roots"] = extra_roots
 
-    # Add "not_affected" VEX entries for kernel CVEs whose affected files were
-    # never compiled, based on the sources actually compiled for this kernel
-    # (only applies to whichever recipe provides virtual/kernel).
     if (d.getVar('CYCLONEDX_VEX_ADD_KERNEL_CVE') == '1'
             and cyclonedx_is_kernel(d) and pn_list['pkgs']):
-        # Protect even Unpatched decisions, which need not produce a statement.
-        explicit_ids = {renderer.normalize_cve_id(cve_id) for cve_id in patched_cves}
-        explicit_ids.update(renderer.normalize_cve_id(cve_id)
-                            for cve_id in (d.getVarFlags('CVE_STATUS') or {}))
-        add_kernel_cve_exclusions(d, version, pn_list['pkgs'], cves, explicit_ids)
-
+        # Protect even Unpatched decisions that do not produce a statement.
+        protected_ids = {renderer.normalize_cve_id(cve_id) for cve_id in patched_cves}
+        protected_ids.update(renderer.normalize_cve_id(cve_id)
+                             for cve_id in (d.getVarFlags('CVE_STATUS') or {}))
+        protected_ids.update(cve['id'] for cve in cves)
+        facts = collect_kernel_cve_facts(d, version, pn_list['pkgs'], protected_ids)
+        if facts:
+            pn_list["kernel_cve"] = facts
 
     # write partial sbom to the recipes work folder
     write_json(os.path.join(d.getVar("CYCLONEDX_PNDATA_WORKDIR"), f"{pn}.json"), pn_list)
@@ -1286,14 +1307,12 @@ def list_runtime_recipes_from_depends(d, depends):
             runtime_recipes.add(recipe)
     return runtime_recipes
 
-def resolve_extra_image_sbom_paths(d):
-    import os
-
+def resolve_extra_image_data_dirs(d):
     # Read the producer's sstate-managed documents, not filenames reconstructed
     # using this image's suffix, timestamp, export directory or link settings.
     current_pn = d.getVar("PN")
     imagedata_root = d.getVar("CYCLONEDX_IMAGEDATA")
-    pkgarchs = list(reversed(d.getVar("SSTATE_ARCHS").split()))
+    pkgarchs = d.getVar("SSTATE_ARCHS").split()[::-1]
     results = []
     for img_name in (d.getVar("CYCLONEDX_EXTRA_RUNTIME_IMAGE_RECIPES") or "").split():
         if img_name == current_pn:
@@ -1301,39 +1320,86 @@ def resolve_extra_image_sbom_paths(d):
             continue
         for pkgarch in pkgarchs:
             imagedata_dir = os.path.join(imagedata_root, pkgarch, img_name)
-            manifest_path = os.path.join(imagedata_dir, "manifest.json")
-            if os.path.exists(manifest_path):
-                manifest = read_json(manifest_path)
-                results.append((img_name,
-                                os.path.join(imagedata_dir, manifest["sbom"]),
-                                os.path.join(imagedata_dir, manifest["vex"])))
+            if os.path.isfile(os.path.join(imagedata_dir, "base-vex.json")):
+                results.append((img_name, imagedata_dir))
                 break
         else:
             bb.warn(f"CYCLONEDX_EXTRA_RUNTIME_IMAGE_RECIPES: image data not found for {img_name}")
     return results
 
-def write_cyclonedx_image_data(d, sbom, vex):
-    import os
-    import shutil
-
-    imagedata_dir = d.getVar("CYCLONEDX_IMAGEDATA_WORKDIR")
-    if os.path.exists(imagedata_dir):
-        shutil.rmtree(imagedata_dir)
-    bb.utils.mkdirhier(imagedata_dir)
-    write_json(os.path.join(imagedata_dir, "bom.json"), sbom)
+def write_cyclonedx_final_data(imagedata_dir, vex):
     write_json(os.path.join(imagedata_dir, "vex.json"), vex)
     write_json(os.path.join(imagedata_dir, "manifest.json"), {
         "sbom": "bom.json",
         "vex": "vex.json",
     })
 
+def deploy_cyclonedx_document(d, doc, workdir, output_var, link_var):
+    def stage_path(var, path):
+        if os.path.isabs(path):
+            path = os.path.relpath(path, d.getVar("CYCLONEDX_EXPORT_DIR"))
+            if path == ".." or path.startswith("../"):
+                bb.fatal(f"{var} must be a relative path or within CYCLONEDX_EXPORT_DIR")
+        return os.path.join(workdir, path)
+
+    path = d.getVar(output_var)
+    if not path:
+        bb.fatal(f"{output_var} must be set")
+    output = stage_path(output_var, path)
+    bb.utils.mkdirhier(os.path.dirname(output))
+    write_json(output, doc)
+    link_name = d.getVar(link_var)
+    if link_name:
+        link = stage_path(link_var, link_name)
+        if link != output:
+            bb.utils.mkdirhier(os.path.dirname(link))
+            os.symlink(os.path.relpath(output, os.path.dirname(link)), link)
+
+def deploy_cyclonedx_image_vex(d):
+    imagedata_dir = os.path.join(d.getVar("CYCLONEDX_IMAGEDATA"), d.getVar("SSTATE_PKGARCH"), d.getVar("PN"))
+    sbom = read_json(os.path.join(imagedata_dir, "bom.json"))
+    vex = read_json(os.path.join(imagedata_dir, "base-vex.json"))
+    assessments = []
+    if d.getVar("CYCLONEDX_VEX_ADD_KERNEL_CVE") == "1":
+        kernels = read_json(os.path.join(imagedata_dir, "kernel-cve-facts.json"))
+        if len(kernels) == 1:
+            facts = next(iter(kernels.values()))
+            exclusions = cyclonedx_kernel_not_affected(d, facts)
+            if exclusions:
+                assessments.append({"cpes": facts["cpes"], "exclusions": exclusions})
+        elif kernels:
+            bb.warn("CYCLONEDX_VEX_ADD_KERNEL_CVE: multiple kernel providers in the image; leaving CVE assessments unchanged")
+
+    # The base VEX already includes each child's recipe statements. Read only
+    # the post-rootfs assessments here so database updates cannot invalidate
+    # a consuming image's do_rootfs, even when it includes other images.
+    for _, child_dir in resolve_extra_image_data_dirs(d):
+        assessments.extend(read_json(os.path.join(child_dir, "kernel-cve-assessments.json")))
+    if assessments:
+        renderer = _cyclonedx_renderer(d)
+        refs_by_cpe = {}
+        for comp in sbom["components"]:
+            if comp.get("cpe"):
+                # The renderer keeps the first logical component for a CPE.
+                refs_by_cpe.setdefault(comp["cpe"], comp["bom-ref"])
+        added = 0
+        for assessment in assessments:
+            refs = [refs_by_cpe[cpe] for cpe in assessment["cpes"] if cpe in refs_by_cpe]
+            added += renderer.merge_kernel_cves(sbom, vex, refs, assessment["exclusions"], log=_cyclonedx_log)
+        bb.note(f"cyclonedx-export: added {added} not_affected kernel CVE statements")
+
+    deploy_cyclonedx_document(d, vex, d.getVar("CYCLONEDX_VEX_EXPORT_WORKDIR"),
+                              "CYCLONEDX_EXPORT_VEX", "CYCLONEDX_EXPORT_VEX_LINK")
+    workdir = d.getVar("CYCLONEDX_VEX_IMAGEDATA_WORKDIR")
+    write_cyclonedx_final_data(workdir, vex)
+    write_json(os.path.join(workdir, "kernel-cve-assessments.json"), assessments)
+
 def export_cyclonedx(d):
     """
     Collect normalized build facts and artifact facts, hand them to the
-    renderer and deploy the SBOM and VEX documents it returns.
+    renderer and stage the documents it returns.
     """
-    import os
-    from pathlib import Path
+    import shutil
     from datetime import datetime, timezone
 
     timestamp = datetime.now(timezone.utc).isoformat()
@@ -1424,7 +1490,9 @@ def export_cyclonedx(d):
     # The completed documents of embedded images are build artifacts; read
     # them here and hand the renderer their contents only.
     included_images = []
-    for img_name, img_sbom_path, img_vex_path in resolve_extra_image_sbom_paths(d):
+    for img_name, child_dir in resolve_extra_image_data_dirs(d):
+        img_sbom_path = os.path.join(child_dir, "bom.json")
+        img_vex_path = os.path.join(child_dir, "base-vex.json")
         if not os.path.exists(img_sbom_path):
             bb.warn(f"CYCLONEDX_EXTRA_RUNTIME_IMAGE_RECIPES: SBOM not found for {img_name}: {img_sbom_path}")
             continue
@@ -1464,42 +1532,26 @@ def export_cyclonedx(d):
     sbom = docs["sbom"]
     vex = docs["vex"]
 
-    export_dir = d.getVar("CYCLONEDX_EXPORT_DIR")
-    tmp_export_dir = d.getVar("CYCLONEDX_TMP_EXPORT_DIR")
-    if os.path.exists(tmp_export_dir):
-        import shutil
-        shutil.rmtree(tmp_export_dir)
-    bb.utils.mkdirhier(tmp_export_dir)
+    export_workdir = d.getVar("CYCLONEDX_TMP_EXPORT_DIR")
+    imagedata_workdir = d.getVar("CYCLONEDX_IMAGEDATA_WORKDIR")
+    for path in (export_workdir, imagedata_workdir):
+        if os.path.exists(path):
+            shutil.rmtree(path)
+        bb.utils.mkdirhier(path)
 
-    def get_cyclonedx_export_path(path_variable_name, required=False):
-        path = d.getVar(path_variable_name)
-        if not path:
-            if required:
-                bb.error(f"{path_variable_name} must be set")
-            else:
-                return path
-        if os.path.isabs(path):
-            if not path.startswith(export_dir):
-                bb.error(path_variable_name + " must be a relative path or start with ${CYCLONEDX_EXPORT_DIR}")
-            else:
-                path = Path(path).relative_to(export_dir)
-        path = os.path.join(tmp_export_dir, path)
-        bb.utils.mkdirhier(os.path.dirname(path))
-        return path
+    deploy_cyclonedx_document(d, sbom, export_workdir, "CYCLONEDX_EXPORT_SBOM", "CYCLONEDX_EXPORT_SBOM_LINK")
+    write_json(os.path.join(imagedata_workdir, "bom.json"), sbom)
+    if not bb.data.inherits_class("image", d):
+        deploy_cyclonedx_document(d, vex, export_workdir, "CYCLONEDX_EXPORT_VEX", "CYCLONEDX_EXPORT_VEX_LINK")
+        write_cyclonedx_final_data(imagedata_workdir, vex)
+        return
 
-    export_sbom = get_cyclonedx_export_path("CYCLONEDX_EXPORT_SBOM", required=True)
-    export_vex = get_cyclonedx_export_path("CYCLONEDX_EXPORT_VEX", required=True)
-
-    write_json(export_sbom, sbom)
-    write_json(export_vex, vex)
-    write_cyclonedx_image_data(d, sbom, vex)
-
-    def make_deploy_symlink(target, link_name):
-        if link_name and target != link_name:
-            target = Path(target).relative_to(os.path.dirname(link_name))
-            os.symlink(target, link_name)
-    make_deploy_symlink(export_sbom, get_cyclonedx_export_path("CYCLONEDX_EXPORT_SBOM_LINK"))
-    make_deploy_symlink(export_vex, get_cyclonedx_export_path("CYCLONEDX_EXPORT_VEX_LINK"))
+    write_json(os.path.join(imagedata_workdir, "base-vex.json"), vex)
+    if d.getVar("CYCLONEDX_VEX_ADD_KERNEL_CVE") == "1":
+        preferred = d.getVar("PREFERRED_PROVIDER_virtual/kernel")
+        kernels = {pn: fragment["kernel_cve"] for pn, fragment in fragments.items()
+                   if "kernel_cve" in fragment and (not preferred or pn == preferred)}
+        write_json(os.path.join(imagedata_workdir, "kernel-cve-facts.json"), kernels)
 
 python do_export_cyclonedx() {
     export_cyclonedx(d)
@@ -1513,13 +1565,21 @@ ROOTFS_POSTUNINSTALL_COMMAND =+ "do_export_cyclonedx"
 export_cyclonedx[vardeps] += "CYCLONEDX_EXPORT_SBOM CYCLONEDX_EXPORT_VEX \
     CYCLONEDX_EXPORT_SBOM_LINK CYCLONEDX_EXPORT_VEX_LINK"
 
-SSTATETASKS += "do_deploy_cyclonedx"
+do_deploy_cyclonedx_base[sstate-inputdirs] = "${CYCLONEDX_TMP_EXPORT_DIR} ${CYCLONEDX_IMAGEDATA_WORKDIR}"
+do_deploy_cyclonedx_base[sstate-outputdirs] = "${CYCLONEDX_EXPORT_DIR} ${CYCLONEDX_IMAGEDATA}/${SSTATE_PKGARCH}/${PN}"
+do_deploy_cyclonedx_base[vardeps] += "CYCLONEDX_EXPORT_DIR CYCLONEDX_EXPORT_SBOM_LINK"
+python do_deploy_cyclonedx_base() {
+    bb.note("Deploying CycloneDX SBOM and base VEX generated by do_rootfs")
+}
+python do_deploy_cyclonedx_base_setscene() {
+    sstate_setscene(d)
+}
+addtask do_deploy_cyclonedx_base_setscene
+
+SSTATETASKS += "do_deploy_cyclonedx ${@'do_deploy_cyclonedx_base' if bb.data.inherits_class('image', d) else ''}"
 do_deploy_cyclonedx[sstate-inputdirs] = "${CYCLONEDX_TMP_EXPORT_DIR} ${CYCLONEDX_IMAGEDATA_WORKDIR}"
 do_deploy_cyclonedx[sstate-outputdirs] = "${CYCLONEDX_EXPORT_DIR} ${CYCLONEDX_IMAGEDATA}/${SSTATE_PKGARCH}/${PN}"
-do_deploy_cyclonedx[vardeps] += "CYCLONEDX_EXPORT_DIR"
-# Link names are stable (no timestamp) so they can safely invalidate sstate without churn.
-do_deploy_cyclonedx[vardeps] += "CYCLONEDX_EXPORT_SBOM_LINK"
-do_deploy_cyclonedx[vardeps] += "CYCLONEDX_EXPORT_VEX_LINK"
+do_deploy_cyclonedx[vardeps] += "CYCLONEDX_EXPORT_DIR CYCLONEDX_EXPORT_VEX CYCLONEDX_EXPORT_VEX_LINK"
 do_deploy_cyclonedx[file-checksums] += "${CYCLONEDX_LAYERDIR}/lib/meta_cyclonedx.py:True"
 python do_deploy_cyclonedx_setscene() {
     sstate_setscene(d)
@@ -1527,21 +1587,26 @@ python do_deploy_cyclonedx_setscene() {
 addtask do_deploy_cyclonedx_setscene
 python do_deploy_cyclonedx() {
     if bb.data.inherits_class("image", d):
-       bb.note("Deploying CycloneDX SBOM and VEX files generated by do_rootfs")
-       return
+        deploy_cyclonedx_image_vex(d)
     else:
-       export_cyclonedx(d)
+        export_cyclonedx(d)
 }
-# Synchronize consumers with the final document producer, including its setscene
-# task. This task has no output of its own.
+
 do_cyclonedx_complete[noexec] = "1"
 python () {
-    if bb.data.inherits_class("image", d):
-        bb.build.addtask("do_deploy_cyclonedx", "do_image_complete", "do_rootfs", d)
-        bb.build.addtask("do_cyclonedx_complete", "do_build", "do_deploy_cyclonedx", d)
-        pn = d.getVar("PN")
-        for img in (d.getVar("CYCLONEDX_EXTRA_RUNTIME_IMAGE_RECIPES") or "").split():
-            if img != pn:
-                d.appendVarFlag("do_rootfs", "depends", f" {img}:do_cyclonedx_complete")
+    if not bb.data.inherits_class("image", d):
+        return
+    bb.build.addtask("do_deploy_cyclonedx_base", "do_image_complete", "do_rootfs", d)
+    d.setVarFlag("do_deploy_cyclonedx", "sstate-inputdirs",
+                 "${CYCLONEDX_VEX_EXPORT_WORKDIR} ${CYCLONEDX_VEX_IMAGEDATA_WORKDIR}")
+    d.setVarFlag("do_deploy_cyclonedx", "cleandirs",
+                 "${CYCLONEDX_VEX_EXPORT_WORKDIR} ${CYCLONEDX_VEX_IMAGEDATA_WORKDIR}")
+    bb.build.addtask("do_deploy_cyclonedx", None, "do_deploy_cyclonedx_base", d)
+    bb.build.addtask("do_cyclonedx_complete", "do_build", "do_deploy_cyclonedx", d)
+    pn = d.getVar("PN")
+    for img in (d.getVar("CYCLONEDX_EXTRA_RUNTIME_IMAGE_RECIPES") or "").split():
+        if img != pn:
+            d.appendVarFlag("do_rootfs", "depends", f" {img}:do_deploy_cyclonedx_base")
+            d.appendVarFlag("do_deploy_cyclonedx", "depends", f" {img}:do_cyclonedx_complete")
 }
 

@@ -347,9 +347,10 @@ Multiple image names are separated by spaces.
 All scope handling above is skipped when `CYCLONEDX_ADD_COMPONENT_SCOPES` is
 disabled.
 
-**Task ordering** is handled automatically. BitBake injects a
-`do_cyclonedx_complete` dependency for each listed image into the parent's
-`do_rootfs`. This waits for the included image's CycloneDX deployment.
+**Task ordering** is handled automatically. The parent's root filesystem waits
+for each included image's SBOM and base VEX. The parent's final VEX also
+waits for the included image's kernel CVE assessments. A database update
+therefore refreshes the VEX without rebuilding either root filesystem.
 
 The documents are read from an internal, sstate-managed image-data store,
 not by reconstructing the included image's public filenames. Each image
@@ -440,7 +441,10 @@ INHIBIT_PACKAGE_DEBUG_SPLIT = "0"
 PACKAGE_DEBUG_SPLIT_STYLE = "debug-with-srcpkg"
 ```
 
-Missing prerequisites produce a warning and skip automatic exclusions.
+Keep the original kernel source and build trees available for VEX deployment
+(for example, exclude the kernel recipe from `rm_work`). If prerequisites
+are missing or those trees no longer match the build, the filter warns and
+skips automatic exclusions.
 
 **Pin the CVE database for reproducible assessments:**
 
@@ -453,7 +457,8 @@ CYCLONEDX_KERNEL_CVE_DB_SRCREV = "<full commit SHA>"
 ```
 
 When pinned, update this value to receive new CVEs and metadata corrections.
-Database updates refresh the assessments without recompiling the kernel.
+Database updates refresh the VEX at `CYCLONEDX_EXPORT_VEX` without recompiling
+the kernel or rebuilding image artifacts.
 
 ### Component Licenses
 

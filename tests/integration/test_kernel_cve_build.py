@@ -25,6 +25,9 @@ PATCHED = "CVE-2099-0008"
 IGNORED = "CVE-2099-0009"
 ADDED = "CVE-2099-0011"
 RETAINED = {f"CVE-2099-{number:04d}" for number in (2, 3, 4, 5, 6, 7, 10)}
+CHILD_VEX = "harness-kernel-child.cyclonedx.vex.json"
+CHILD_SBOM = "harness-kernel-child.cyclonedx.bom.json"
+VEX_LINK = "current.cyclonedx.vex.json"
 
 
 @pytest.fixture(scope="module")
@@ -35,6 +38,7 @@ def kernel_cve_runs(container_runtime):
         ("disabled", "0", REVISION_ONE),
         ("enabled", "1", REVISION_ONE),
         ("updated", "1", REVISION_TWO),
+        ("disabled-again", "0", REVISION_ONE),
     ):
         record = recorder.invoke(
             "kernel-cve-" + name, config=CONFIG,
@@ -52,17 +56,20 @@ def kernel_cve_runs(container_runtime):
             f"expected one kernel packaging evidence file, got {paths};\n{record.output_tail}")
         evidence = json.loads(paths[0].read_text())
         documents = record.documents
+        child_vex = documents.document(CHILD_VEX, "included image VEX")
+        linked_vex = documents.document(VEX_LINK, "current image VEX")
         # Capture immediately: later profiles reuse the same deploy paths.
         for filename, data in (("bom.json", documents.sbom), ("vex.json", documents.vex),
-                               ("packaging.json", evidence)):
+                               (CHILD_VEX, child_vex), ("packaging.json", evidence)):
             (capture / filename).write_text(json.dumps(data, indent=2))
-        results[name] = SimpleNamespace(record=record, documents=documents, evidence=evidence)
+        results[name] = SimpleNamespace(record=record, documents=documents, evidence=evidence,
+                                        child_vex=child_vex, linked_vex=linked_vex)
     return results
 
 
-def statements(run):
-    entries = run.documents.vex.get("vulnerabilities", [])
-    return {entry["id"]: entry for entry in entries if entry["id"].startswith("CVE-2099-")}
+def statements(vex):
+    return {entry["id"]: entry for entry in vex["vulnerabilities"]
+            if entry["id"].startswith("CVE-2099-")}
 
 
 def test_kernel_and_module_have_real_packaging_debug_evidence(kernel_cve_runs):
@@ -75,15 +82,20 @@ def test_kernel_and_module_have_real_packaging_debug_evidence(kernel_cve_runs):
 
 
 def test_disabled_filter_adds_no_database_task_or_automatic_assessment(kernel_cve_runs):
-    run = kernel_cve_runs["disabled"]
-    assert run.evidence["database_in_graph"] is False
-    assert set(statements(run)) == {PATCHED, IGNORED}
+    for name in ("disabled", "disabled-again"):
+        run = kernel_cve_runs[name]
+        delivered = run.record.reran_tasks | kas_env.setscene_restored_tasks(run.record.log)
+        assert not any("/cyclonedx-cvelist-native.bb:" in task for task in delivered)
+        assert set(statements(run.documents.vex)) == {PATCHED, IGNORED}
+        assert set(statements(run.child_vex)) == {PATCHED, IGNORED}
+        assert run.linked_vex == run.documents.vex
 
 
 def test_only_uncompiled_c_case_is_automatically_excluded(kernel_cve_runs):
     run = kernel_cve_runs["enabled"]
-    assert run.evidence["database_in_graph"] is True
-    cves = statements(run)
+    assert not run.evidence["database_in_graph"]
+    assert EXCLUDED in statements(run.child_vex)
+    cves = statements(run.documents.vex)
     assert set(cves) == {EXCLUDED, PATCHED, IGNORED}
     assert RETAINED.isdisjoint(cves)
     analysis = cves[EXCLUDED]["analysis"]
@@ -93,7 +105,7 @@ def test_only_uncompiled_c_case_is_automatically_excluded(kernel_cve_runs):
 
 def test_patch_and_explicit_recipe_decisions_take_precedence(kernel_cve_runs):
     for run in kernel_cve_runs.values():
-        cves = statements(run)
+        cves = statements(run.documents.vex)
         assert cves[PATCHED]["analysis"]["state"] == "resolved"
         assert cves[IGNORED]["analysis"]["state"] == "not_affected"
         assert cves[IGNORED]["analysis"].get("justification") != "code_not_present"
@@ -103,17 +115,17 @@ def test_patch_and_explicit_recipe_decisions_take_precedence(kernel_cve_runs):
 def test_kernel_assessments_cover_all_components_once_and_resolve(kernel_cve_runs):
     for name in ("enabled", "updated"):
         run = kernel_cve_runs[name]
-        cves = statements(run)
+        cves = statements(run.documents.vex)
         expected = {affect["ref"] for affect in cves[PATCHED]["affects"]}
         actual = [affect["ref"] for affect in cves[EXCLUDED]["affects"]]
-        assert expected and set(actual) == expected
+        assert len(expected) >= 2 and set(actual) == expected
         assert len(actual) == len(set(actual))
         sbom = run.documents.sbom
         serial = sbom["serialNumber"].removeprefix("urn:uuid:")
-        refs = {component["bom-ref"] for component in sbom["components"]}
+        purls = {component["bom-ref"]: component.get("purl", "") for component in sbom["components"]}
         for ref in actual:
             assert ref.startswith(f"urn:cdx:{serial}/1#")
-            assert ref.rsplit("#", 1)[1] in refs
+            assert purls[ref.rsplit("#", 1)[1]].startswith("pkg:generic/")
         ids = [entry["id"] for entry in run.documents.vex.get("vulnerabilities", [])
                if entry["id"].startswith("CVE-2099-")]
         assert len(ids) == len(set(ids))
@@ -127,20 +139,22 @@ def test_filtering_leaves_image_sbom_unchanged(kernel_cve_runs):
         assert document_compare.first_difference(sboms[0], sbom) is None
 
 
-def test_database_revision_refreshes_assessment_without_kernel_recompilation(kernel_cve_runs):
+def test_database_revision_refreshes_both_vex_files_without_rebuilding_kernel_or_images(kernel_cve_runs):
     before, after = kernel_cve_runs["enabled"], kernel_cve_runs["updated"]
-    assert before.evidence["database_revision"] == REVISION_ONE
-    assert after.evidence["database_revision"] == REVISION_TWO
-    assert ADDED not in statements(before)
-    assert set(statements(after)) == {EXCLUDED, PATCHED, IGNORED, ADDED}
+    assert ADDED not in statements(before.documents.vex)
+    assert set(statements(after.documents.vex)) == {EXCLUDED, PATCHED, IGNORED, ADDED}
+    assert ADDED in statements(after.child_vex)
+    for name in (kas_env.SBOM_NAME, CHILD_SBOM):
+        assert before.record.checksums[name] == after.record.checksums[name]
     tasks = after.record.reran_tasks
     delivered = tasks | kas_env.setscene_restored_tasks(after.record.log)
-    assert after.evidence["database_task"] in {
-        task.rsplit("/", 1)[-1] for task in delivered
-    }, after.record.output_tail
-    assert any("/linux-yocto_" in task and task.endswith(":do_populate_cyclonedx")
-               for task in tasks), after.record.output_tail
-    assert not any("/linux-yocto_" in task and task.endswith(":do_compile")
+    for recipe_task in ("cyclonedx-cvelist-native.bb:do_populate_sysroot",
+                        "harness-kernel-child.bb:do_deploy_cyclonedx",
+                        "core-image-minimal.bb:do_deploy_cyclonedx"):
+        assert any(task.endswith("/" + recipe_task) for task in delivered), after.record.output_tail
+    assert not any("/linux-yocto_" in task and task.endswith((":do_populate_cyclonedx", ":do_compile"))
+                   for task in tasks), after.record.output_tail
+    assert not any(task.rsplit(":", 1)[-1].startswith(("do_rootfs", "do_image"))
                    for task in tasks), after.record.output_tail
 
 
@@ -148,3 +162,4 @@ def test_kernel_filter_documents_match_cyclonedx_schema(kernel_cve_runs, cyclone
     for run in kernel_cve_runs.values():
         cyclonedx_validator.validate(run.documents.sbom)
         cyclonedx_validator.validate(run.documents.vex)
+        cyclonedx_validator.validate(run.child_vex)
