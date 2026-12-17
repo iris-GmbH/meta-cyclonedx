@@ -158,6 +158,36 @@ def test_adp_paths_are_not_overlooked(kernel):
     assert exclusions(kernel) == {}
 
 
+def supplier_adp(product_vendor="Siemens", adp_type="supplier", files=None):
+    entry = {"vendor": product_vendor, "product": "Device - GNU/Linux subsystem",
+             "versions": [{"status": "affected", "version": "0", "lessThan": "*", "versionType": "custom"}],
+             "defaultStatus": "unknown"}
+    if product_vendor == "Linux":
+        entry.update(product="Linux", programFiles=files or ["drivers/header.h"])
+    return {"x_adpType": adp_type, "affected": [entry]}
+
+
+def test_supplier_adp_for_own_product_does_not_block_exclusion(kernel):
+    cve_id, data = record(kernel)
+    data["containers"]["adp"] = [supplier_adp()]
+    save(kernel, cve_id, data)
+    assert list(exclusions(kernel)) == [cve_id]
+
+
+def test_supplier_adp_naming_linux_files_is_still_checked(kernel):
+    cve_id, data = record(kernel)
+    data["containers"]["adp"] = [supplier_adp("Linux")]
+    save(kernel, cve_id, data)
+    assert exclusions(kernel) == {}
+
+
+def test_non_supplier_adp_for_other_product_still_retains_cve(kernel):
+    cve_id, data = record(kernel)
+    data["containers"]["adp"] = [supplier_adp(adp_type=None)]
+    save(kernel, cve_id, data)
+    assert exclusions(kernel) == {}
+
+
 @pytest.mark.parametrize("state", ["REJECTED", "RESERVED", None])
 def test_unpublished_or_unknown_metadata_retains_cve(kernel, state):
     cve_id, data = record(kernel)
