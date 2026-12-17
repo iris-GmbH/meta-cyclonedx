@@ -213,12 +213,78 @@ def class_function(name, namespace):
     """Execute the production BitBake adapter without requiring BitBake."""
     path = Path(__file__).resolve().parents[1] / "classes/cyclonedx-export.bbclass"
     lines = path.read_text().splitlines(keepends=True)
-    start = next(i for i, line in enumerate(lines) if line.startswith(f"def {name}("))
+    task_header = f"python {name}() {{\n"
+    start = next(i for i, line in enumerate(lines)
+                 if line.startswith(f"def {name}(") or line == task_header)
     end = start + 1
     while end < len(lines) and (not lines[end].strip() or lines[end][0].isspace()):
         end += 1
-    exec(compile("".join(lines[start:end]), str(path), "exec"), namespace)
+    if lines[start] == task_header:
+        lines[start] = f"def {name}(d):\n"
+    exec(compile("\n" * start + "".join(lines[start:end]), str(path), "exec"), namespace)
     return namespace[name]
+
+
+@pytest.mark.parametrize("scanner,spdx3", [(False, False), (True, False), (True, True)],
+                         ids=["kernel-only", "with-yocto-report", "with-spdx3-ratings"])
+def test_checked_vex_publishes_kernel_assessments(tmp_path, scanner, spdx3):
+    bb = Mock()
+    bb.data.inherits_class.side_effect = lambda name, d: (
+        name == "image" or (scanner and name == "sbom-cve-check"))
+    bb.utils.mkdirhier.side_effect = lambda path: Path(path).mkdir(parents=True, exist_ok=True)
+    kernel_cve, scanner_cve = "CVE-2099-0001", "CVE-2099-0002"
+    namespace = {"bb": bb, "os": os,
+                 "cyclonedx_kernel_not_affected": lambda d, facts: {kernel_cve: "not compiled"}}
+    for helper in ("cyclonedx_kernel_cve_enabled", "cyclonedx_checked_vex_enabled",
+                   "_cyclonedx_renderer", "_cyclonedx_log", "read_json", "write_json"):
+        class_function(helper, namespace)
+    check = class_function("do_cyclonedx_sbom_cve_check", namespace)
+    values = {
+        "CYCLONEDX_VEX_ADD_KERNEL_CVE": "1",
+        "CYCLONEDX_IMAGEDATA": str(tmp_path / "images"),
+        "SSTATE_PKGARCH": "qemux86_64", "PN": "image",
+        "CYCLONEDX_SBOM_CVE_CHECK_DEPLOYDIR": str(tmp_path / "deploy"),
+        "CYCLONEDX_SBOM_CVE_CHECK_IMAGEDATA_WORKDIR": str(tmp_path / "checked"),
+        "CYCLONEDX_EXPORT_SBOM_CVE_CHECK_VEX": "checked.vex.json",
+        "CYCLONEDX_EXPORT_VEX_LINK": "image.vex.json",
+        "DEPLOY_DIR_IMAGE": str(tmp_path), "IMAGE_LINK_NAME": "image",
+    }
+    imagedata = tmp_path / "images/qemux86_64/image"
+    imagedata.mkdir(parents=True)
+    write_json = namespace["write_json"]
+    write_json(imagedata / "bom.json", {
+        "serialNumber": "urn:uuid:aaaa0000-0000-4000-8000-000000000000",
+        "components": [{"bom-ref": "kernel", "purl": "pkg:yocto/linux-yocto@7.2.8"}],
+    })
+    write_json(imagedata / "vex.json", {"vulnerabilities": []})
+    write_json(imagedata / "kernel-cve.json", {"linux-yocto": {}})
+    exports = {}
+    if scanner:
+        exports["SBOM_CVE_CHECK_EXPORT_CVECHECK"] = ".yocto.json"
+        write_json(tmp_path / "image.yocto.json", {"package": [{"name": "linux-yocto", "issue": [
+            {"id": scanner_cve, "status": "Patched", "detail": "fixed-by-backport"},
+        ]}]})
+    if spdx3:
+        exports["SBOM_CVE_CHECK_EXPORT_SPDX3"] = ".spdx.json"
+        write_json(tmp_path / "image.spdx.json", {"@graph": [
+            {"type": "security_Vulnerability", "spdxId": "urn:vuln:kernel",
+             "externalIdentifier": [{"externalIdentifierType": "cve", "identifier": kernel_cve}]},
+            {"type": "security_CvssV3VulnAssessmentRelationship", "from": "urn:vuln:kernel",
+             "security_score": 7.5},
+        ]})
+    if exports:
+        values["SBOM_CVE_CHECK_EXPORT_VARS"] = " ".join(exports)
+
+    check(SimpleNamespace(getVar=values.get, getVarFlag=lambda name, flag: exports[name]))
+
+    deployed = namespace["read_json"](tmp_path / "deploy/image.vex.json")
+    statements = {v["id"]: v for v in deployed["vulnerabilities"]}
+    expected = {kernel_cve: "not_affected"}
+    if scanner:
+        expected[scanner_cve] = "resolved"
+    assert {cve: v["analysis"]["state"] for cve, v in statements.items()} == expected
+    assert statements[kernel_cve].get("ratings") == (
+        [{"score": 7.5, "method": "CVSSv3"}] if spdx3 else None)
 
 
 def test_provider_detection_includes_default_kernel_but_not_modules():
