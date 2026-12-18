@@ -326,32 +326,23 @@ python package_kernel_uncompiled() {
 }
 
 def collect_kernel_cve_facts(d, version, packages, protected_ids):
-    evidence = kernel_compilation_evidence(d)
-    if not evidence:
+    kernel_filter = load_kernel_cve_module('meta_cyclonedx_kernel', os.path.join(
+        d.getVar('CYCLONEDX_LAYERDIR'), 'lib', 'meta_cyclonedx_kernel.py'))
+    path = os.path.join(d.getVar('PKGDESTWORK'), 'kernel-uncompiled.json')
+    try:
+        facts = kernel_filter.read_kernel_cve_facts(path, version)
+    except (OSError, ValueError) as error:
+        bb.warn('CYCLONEDX_VEX_ADD_KERNEL_CVE: cannot use %s (%s); leaving CVE assessments unchanged'
+                % (path, error))
         return
-    _, mapper, compiled, fingerprint, _ = evidence
-    return {
-        "version": version,
-        "cpes": sorted({pkg["cpe"] for pkg in packages}),
-        "compiled_sources": sorted(compiled),
-        "protected_ids": sorted(protected_ids),
-        "source_roots": mapper.roots,
-        "tree_fingerprint": fingerprint,
-    }
+    facts["protected_ids"] = sorted(set(facts["protected_ids"]) | protected_ids)
+    facts["cpes"] = sorted({pkg["cpe"] for pkg in packages})
+    return facts
 
 def cyclonedx_kernel_not_affected(d, facts):
     kernel_filter = load_kernel_cve_module('meta_cyclonedx_kernel', os.path.join(
         d.getVar('CYCLONEDX_LAYERDIR'), 'lib', 'meta_cyclonedx_kernel.py'))
-    try:
-        mapper = kernel_filter.SourcePaths(facts["source_roots"])
-        fingerprint, candidates = kernel_filter.kernel_source_snapshot(mapper)
-        if fingerprint != facts["tree_fingerprint"]:
-            raise ValueError('kernel source or build tree differs from the one used for this image')
-    except (OSError, ValueError) as error:
-        bb.warn('CYCLONEDX_VEX_ADD_KERNEL_CVE: retain the original kernel source and build trees (%s); '
-                'leaving CVE assessments unchanged' % error)
-        return {}
-    uncompiled = kernel_filter.uncompiled_c_files(set(facts["compiled_sources"]), mapper, candidates)
+    uncompiled = facts["uncompiled_sources"]
     if not uncompiled:
         return {}
     try:
