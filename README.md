@@ -455,17 +455,18 @@ kernel source and build directories, the filter leaves CVE assessments unchanged
 
 **Yocto build settings:**
 
-Enable source-aware debug packaging and retain build files in the kernel `.bbappend`:
+Enable source-aware debug packaging in the kernel `.bbappend`:
 
 ```bitbake
 INHIBIT_PACKAGE_DEBUG_SPLIT = "0"
 PACKAGE_DEBUG_SPLIT_STYLE = "debug-with-srcpkg"
 ```
 
-Keep the original kernel source and build trees available for VEX deployment
-(for example, exclude the kernel recipe from `rm_work`). If prerequisites
-are missing or those trees no longer match the build, the filter warns and
-skips automatic exclusions.
+The kernel CVE filter supports sstate reuse across build directories and CI
+runners and is compatible with `rm_work`.
+
+If the required kernel information is missing or invalid, the filter logs a
+warning and leaves CVE assessments unchanged.
 
 **Pin the CVE database for reproducible assessments:**
 

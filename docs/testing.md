@@ -59,18 +59,22 @@ The `tests/integration/kas/kernel-cve.yml` overlay enables kernel DWARF
 and the `dummy` module. Synthetic CVEs pass through the database task used by
 the filter, so the build needs no full CVEProject database download.
 
-Four builds compare filtering disabled, enabled, enabled with an updated
-database, and disabled again in the same workspace. Only the included image
-runs kernel assessment; both images' deployed VEX must reflect its results.
+The profile first builds with filtering disabled and enabled. A fresh build
+directory then reuses the same sstate cache. The test restores the kernel
+CycloneDX data, forces a miss for just the kernel CycloneDX fragment, and
+updates the database without rebuilding the kernel. It checks that the
+original source and build trees are absent from this directory. The final
+build disables the filter again in the initial workspace.
+
+Only the included image runs kernel assessment. Both images' deployed VEX
+files must reflect its results.
 Checks cover source matching, explicit decisions, alias coverage, VEX
 references and schemas, disabled-state cleanup, and a database-only update
 that refreshes both VEX files without rerunning kernel or image tasks or
 changing either SBOM. Documents and packaging evidence are saved under
 `.integration/kernel-cve-evidence/`.
 
-The main suite's prerequisites apply; skips do not establish acceptance.
-The kernel is built and packaged without saving those outputs to sstate;
-source/build trees are retained for filtering.
+The main suite's prerequisites apply. Skips do not establish acceptance.
 
 ## Invocation modes
 
