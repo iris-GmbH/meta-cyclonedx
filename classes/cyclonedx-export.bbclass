@@ -213,6 +213,11 @@ python () {
         return
     kernel_filter = '${CYCLONEDX_LAYERDIR}/lib/meta_cyclonedx_kernel.py'
     if cyclonedx_is_kernel(d):
+        # PACKAGEFUNCS runs after OE has saved the per-binary debug sources.
+        d.appendVar('PACKAGEFUNCS', ' package_kernel_uncompiled')
+        d.appendVarFlag('do_package', 'vardeps', ' CVE_STATUS')
+        d.appendVarFlag('do_package', 'file-checksums',
+                        ' %s:True ${CYCLONEDX_LAYERDIR}/lib/meta_cyclonedx.py:True' % kernel_filter)
         d.appendVarFlag('do_populate_cyclonedx', 'file-checksums', ' %s:True' % kernel_filter)
     if not bb.data.inherits_class('image', d):
         return
@@ -265,7 +270,7 @@ def kernel_cve_filter_prerequisite_error(d):
         with open(config_path, encoding='utf-8') as config_file:
             config = {line.strip() for line in config_file}
     except OSError as error:
-        return 'cannot read kernel configuration %s; keep the kernel build tree available (%s)' % (config_path, error)
+        return 'cannot read kernel configuration %s (%s)' % (config_path, error)
     if 'CONFIG_DEBUG_INFO=y' not in config:
         return 'enable CONFIG_DEBUG_INFO in the kernel (select a DWARF option under Debug information)'
     if 'CONFIG_DEBUG_INFO_SPLIT=y' in config:
@@ -280,7 +285,7 @@ def load_kernel_cve_module(name, path):
     spec.loader.exec_module(module)
     return module
 
-def collect_kernel_cve_facts(d, version, packages, protected_ids):
+def kernel_compilation_evidence(d):
     problem = kernel_cve_filter_prerequisite_error(d)
     if problem:
         bb.warn('CYCLONEDX_VEX_ADD_KERNEL_CVE: %s; leaving CVE assessments unchanged' % problem)
@@ -297,10 +302,34 @@ def collect_kernel_cve_facts(d, version, packages, protected_ids):
         compiled = kernel_filter.compiled_source_paths(get_kernel_compiled_sources(d), mapper, _cyclonedx_log)
         if not compiled:
             return
-        fingerprint, _ = kernel_filter.kernel_source_snapshot(mapper)
+        fingerprint, candidates = kernel_filter.kernel_source_snapshot(mapper)
+        return kernel_filter, mapper, compiled, fingerprint, candidates
     except (OSError, ValueError) as error:
         bb.warn('CYCLONEDX_VEX_ADD_KERNEL_CVE: %s; leaving CVE assessments unchanged' % error)
         return
+
+python package_kernel_uncompiled() {
+    from oe.cve_check import get_patched_cves
+
+    evidence = kernel_compilation_evidence(d)
+    if not evidence:
+        return
+    kernel_filter, mapper, compiled, _, candidates = evidence
+    renderer = _cyclonedx_renderer(d)
+    # Patch files may be unavailable when only do_package is restored.
+    ids = set(get_patched_cves(d)) | set(d.getVarFlags('CVE_STATUS') or {})
+    write_json(os.path.join(d.getVar('PKGDESTWORK'), 'kernel-uncompiled.json'), {
+        "version": d.getVar('CVE_VERSION'),
+        "protected_ids": sorted({renderer.normalize_cve_id(cve_id) for cve_id in ids}),
+        "uncompiled_sources": kernel_filter.uncompiled_c_files(compiled, mapper, candidates),
+    })
+}
+
+def collect_kernel_cve_facts(d, version, packages, protected_ids):
+    evidence = kernel_compilation_evidence(d)
+    if not evidence:
+        return
+    _, mapper, compiled, fingerprint, _ = evidence
     return {
         "version": version,
         "cpes": sorted({pkg["cpe"] for pkg in packages}),
