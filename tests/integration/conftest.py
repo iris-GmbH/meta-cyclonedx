@@ -113,7 +113,7 @@ class KasRunRecorder:
     def __getitem__(self, name):
         return self.results[name]
 
-    def invoke(self, name, extra_env=None, config="kas.yml"):
+    def invoke(self, name, extra_env=None, config="kas.yml", build_dir=None):
         """Run the matrix configuration under this name; return its record.
 
         *config* selects an alternative kas profile, such as the kernel-CVE
@@ -173,6 +173,8 @@ class KasRunRecorder:
             self._pinned = True
         kas_env.ensure_fixture_layer()
         env = kas_env.workspace_env()
+        if build_dir is not None:
+            env["KAS_BUILD_DIR"] = str(build_dir)
         env["KAS_CONTAINER_ENGINE"] = self.engine
         command, env_extras = kas_env.kas_invocation(
             self.engine, extra_env=extra_env, config=config)
@@ -182,7 +184,7 @@ class KasRunRecorder:
             engine=self.engine,
             returncode=returncode,
             output=lines,
-            build_dir=kas_env.build_dir(),
+            build_dir=build_dir or kas_env.build_dir(),
         )
         self.results[name] = record = RunRecord(name, build, lines)
         return record
