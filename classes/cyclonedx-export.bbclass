@@ -905,6 +905,11 @@ def generate_layer_references(d):
         references.append(reference)
     return references
 
+# Resolve files with full paths, but hash only the ordered layer names.
+# BBLAYERS can contain TOPDIR, which changes on a fresh runner.
+CYCLONEDX_SOURCE_LAYERS = "${BBLAYERS}"
+CYCLONEDX_SOURCE_LAYERS[vardepvalue] = "${@' '.join(os.path.basename(os.path.normpath(p)) for p in d.getVar('BBLAYERS').split())}"
+
 def find_local_source_layer(d, local_path):
     """
     Find the configured Yocto layer containing a resolved local source.
@@ -913,7 +918,7 @@ def find_local_source_layer(d, local_path):
 
     source_path = os.path.realpath(local_path)
     match = None
-    for layer_path in (d.getVar("BBLAYERS") or "").split():
+    for layer_path in (d.getVar("CYCLONEDX_SOURCE_LAYERS") or "").split():
         layer_root = os.path.realpath(layer_path)
         try:
             relative_path = os.path.relpath(source_path, layer_root)
@@ -1611,6 +1616,10 @@ SSTATETASKS += "do_cyclonedx_sbom_cve_check"
 do_cyclonedx_sbom_cve_check[cleandirs] = "${CYCLONEDX_SBOM_CVE_CHECK_DEPLOYDIR} ${CYCLONEDX_SBOM_CVE_CHECK_IMAGEDATA_WORKDIR}"
 do_cyclonedx_sbom_cve_check[sstate-inputdirs] = "${CYCLONEDX_SBOM_CVE_CHECK_DEPLOYDIR} ${CYCLONEDX_SBOM_CVE_CHECK_IMAGEDATA_WORKDIR}"
 do_cyclonedx_sbom_cve_check[sstate-outputdirs] = "${CYCLONEDX_EXPORT_DIR} ${CYCLONEDX_IMAGEDATA}/${SSTATE_PKGARCH}/${PN}/sbom-cve-check"
+# Track the layer files by content, independent of the checkout path.
+CYCLONEDX_LAYERDIR[vardepvalue] = ""
+do_populate_cyclonedx[file-checksums] += "${CYCLONEDX_LAYERDIR}/meta/files/spdx-license-list-data/licenses-${CYCLONEDX_SPEC_VERSION}.json:True"
+
 # The renderer module produces the documents; keep its contents in the
 # task signatures of every task that executes it. BitBake encodes
 # file-checksums entries as `path:exists` (cf. oe-core's SPDX3_DEP_FILES);
