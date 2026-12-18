@@ -438,19 +438,14 @@ INHIBIT_PACKAGE_DEBUG_SPLIT = "0"
 PACKAGE_DEBUG_SPLIT_STYLE = "debug-with-srcpkg"
 ```
 
-Keep the original kernel source and build trees in the build workspace for VEX
-refreshes. If you use `rm_work`, add the kernel recipe to `RM_WORK_EXCLUDE` in
-your distro configuration or `local.conf`, for example `RM_WORK_EXCLUDE += "linux-yocto"`.
-An image restored from sstate alone does not provide these trees. Missing or
-changed trees produce a warning and skip automatic kernel exclusions.
+The kernel CVE filter supports sstate reuse across build directories and CI
+runners and is compatible with `rm_work`.
 
-The kernel recipe records the compiled source paths and a fingerprint of the
-source files and configuration used for matching.
-The CVE database is read after `do_rootfs`, when the image's checked VEX is
-written (see [sbom-cve-check Results](#sbom-cve-check-results)). Database updates
-can refresh those exclusions without rebuilding the kernel's CycloneDX data
-or the root filesystem. `CYCLONEDX_EXPORT_VEX_LINK` points at the checked VEX,
-which includes the automatic kernel exclusions.
+If the required kernel information is missing or invalid, the filter logs a
+warning and leaves CVE assessments unchanged.
+
+CVE database updates can refresh the VEX without rebuilding the kernel or
+root filesystem. `CYCLONEDX_EXPORT_VEX_LINK` points to the updated VEX.
 
 ### sbom-cve-check Results
 
