@@ -15,7 +15,7 @@ import pytest
 
 import meta_cyclonedx
 from meta_cyclonedx_kernel import (SourcePaths, compiled_source_paths, find_exclusions,
-                                   kernel_source_snapshot, uncompiled_c_files)
+                                   read_kernel_cve_facts, uncompiled_c_files)
 
 
 @pytest.fixture
@@ -63,8 +63,7 @@ def exclusions(kernel, protected=(), version="6.6.1+git123"):
     compiled = compiled_source_paths(kernel.compiled, kernel.mapper, log)
     if not compiled:
         return {}
-    _, candidates = kernel_source_snapshot(kernel.mapper)
-    uncompiled = uncompiled_c_files(compiled, kernel.mapper, candidates)
+    uncompiled = uncompiled_c_files(compiled, kernel.mapper)
     return find_exclusions(kernel.db, uncompiled, version, kernel.matcher, protected, log)
 
 
@@ -352,8 +351,12 @@ def test_enabled_filter_tracks_matcher_in_assessment_signature(tmp_path):
     d = Mock(getVar=values.get)
     namespace["bb"].data.inherits_class.return_value = False
     configure(d)
-    d.appendVarFlag.assert_called_once_with(
-        "do_populate_cyclonedx", "file-checksums", " ${CYCLONEDX_LAYERDIR}/lib/meta_cyclonedx_kernel.py:True")
+    d.appendVar.assert_called_once_with("PACKAGEFUNCS", " package_kernel_uncompiled")
+    kernel_module = "${CYCLONEDX_LAYERDIR}/lib/meta_cyclonedx_kernel.py:True"
+    d.appendVarFlag.assert_any_call("do_package", "vardeps", " CVE_STATUS")
+    d.appendVarFlag.assert_any_call(
+        "do_package", "file-checksums", f" {kernel_module} ${{CYCLONEDX_LAYERDIR}}/lib/meta_cyclonedx.py:True")
+    d.appendVarFlag.assert_any_call("do_populate_cyclonedx", "file-checksums", f" {kernel_module}")
     d.reset_mock()
     values["PROVIDES"] = "image-test"
     namespace["bb"].data.inherits_class.return_value = True
@@ -423,12 +426,16 @@ def adapter(kernel, tmp_path, monkeypatch):
         "Version = str\ndef get_cpe_applicability(record, version):\n    return (True,)\n")
     (kernel.build / ".config").write_text("CONFIG_DEBUG_INFO=y\nCONFIG_DEBUG_INFO_DWARF4=y\n")
     values = {
+        "PKGDESTWORK": str(tmp_path / "pkgdata"), "CVE_VERSION": "6.6.1",
         "COREBASE": str(corebase), "CYCLONEDX_LAYERDIR": str(Path(__file__).resolve().parents[1]),
         "S": str(kernel.source), "B": str(kernel.build), "BP": "linux-test-6.6.1",
         "KERNEL_SRC_PATH": "/usr/src/kernel", "CYCLONEDX_KERNEL_CVE_DB_DIR": str(kernel.db),
     }
     oe = ModuleType("oe")
     oe.package = ModuleType("oe.package")
+    oe.cve_check = ModuleType("oe.cve_check")
+    oe.cve_check.get_patched_cves = lambda d: {}
+    monkeypatch.setitem(sys.modules, "oe.cve_check", oe.cve_check)
     reader = Mock(return_value={"boot/vmlinux-6.6.1": list(kernel.compiled)})
     oe.package.read_debugsources_info = reader
     monkeypatch.setitem(sys.modules, "oe", oe)
@@ -444,50 +451,88 @@ def adapter(kernel, tmp_path, monkeypatch):
     class_function("load_kernel_cve_module", namespace)
     class_function("kernel_cve_filter_prerequisite_error", namespace)
     class_function("get_kernel_compiled_sources", namespace)
+    class_function("_cyclonedx_renderer", namespace)
+    class_function("write_json", namespace)
+    package = class_function("package_kernel_uncompiled", namespace)
     collect = class_function("collect_kernel_cve_facts", namespace)
     match = class_function("cyclonedx_kernel_not_affected", namespace)
-    d = Mock(getVar=values.get)
+    d = Mock(getVar=values.get, getVarFlags=lambda name: {})
+    pkgdata = Path(values["PKGDESTWORK"])
+    pkgdata.mkdir()
 
     def collect_facts(protected=()):
-        return collect(d, "6.6.1", protected)
+        return collect(d, "6.6.1", set(protected))
 
     def assess():
-        facts = collect_facts()
-        return list(match(d, facts)) if facts else []
+        package(d)
+        if not (pkgdata / "kernel-uncompiled.json").exists():
+            return []
+        return list(match(d, collect_facts()))
 
-    return SimpleNamespace(assess=assess, collect=collect_facts, match=lambda facts: match(d, facts),
-                           values=values, bb=bb, reader=reader,
+    return SimpleNamespace(assess=assess, package=lambda: package(d), collect=collect_facts,
+                           match=lambda facts: match(d, facts), values=values, bb=bb, reader=reader,
                            script=contrib / "improve_kernel_cve_report.py")
 
 
-def test_image_assesses_new_database_with_retained_kernel_trees(kernel, adapter):
+def test_image_assesses_new_database_from_restored_package(kernel, adapter, tmp_path):
     protected_id, _ = record(kernel, 1)
     eligible_id, _ = record(kernel, 2)
     record(kernel, 3, files=["drivers/present.c"])
-    facts = json.loads(json.dumps(adapter.collect(protected={protected_id})))
-    assert "uncompiled_sources" not in facts
+    adapter.package()
+    fresh = tmp_path / "fresh/pkgdata"
+    shutil.copytree(adapter.values["PKGDESTWORK"], fresh)
+    adapter.values["PKGDESTWORK"] = str(fresh)
+    shutil.rmtree(kernel.source)
+    shutil.rmtree(kernel.build)
+    facts = adapter.collect(protected={protected_id})
+    assert facts == {"version": "6.6.1", "protected_ids": [protected_id],
+                     "uncompiled_sources": ["drivers/absent.c", "drivers/other.c"]}
     assert set(adapter.match(facts)) == {eligible_id}
     new_id, _ = record(kernel, 4)
-    assert set(adapter.match(facts)) == {eligible_id, new_id}
+    assert set(adapter.match(json.loads(json.dumps(facts)))) == {eligible_id, new_id}
     adapter.reader.assert_called_once()
 
 
 @pytest.mark.parametrize("tree", ["source", "build"])
-def test_missing_kernel_tree_disables_automatic_exclusions(kernel, adapter, tree):
-    record(kernel)
-    facts = adapter.collect()
+def test_missing_kernel_tree_at_packaging_disables_automatic_exclusions(kernel, adapter, tree):
     shutil.rmtree(getattr(kernel, tree))
-    assert adapter.match(facts) == {}
-    assert "retain the original kernel source and build trees" in adapter.bb.warn.call_args.args[0]
+    assert adapter.assess() == []
+    warning = kernel.logs[0][1] if kernel.logs else adapter.bb.warn.call_args.args[0]
+    assert "leaving CVE assessments unchanged" in warning
 
 
-@pytest.mark.parametrize("tree,filename", [("source", "drivers/absent.c"), ("build", ".config")])
-def test_changed_kernel_tree_disables_automatic_exclusions(kernel, adapter, tree, filename):
-    record(kernel)
-    facts = adapter.collect()
-    (getattr(kernel, tree) / filename).write_text("replacement\n")
-    assert adapter.match(facts) == {}
-    assert "differs from the one used for this image" in adapter.bb.warn.call_args.args[0]
+@pytest.mark.parametrize("contents", [None, b"{", b"[]", b"{}", b"\xff"])
+def test_missing_or_unreadable_kernel_cache_preserves_assessments(adapter, contents):
+    if contents is not None:
+        (Path(adapter.values["PKGDESTWORK"]) / "kernel-uncompiled.json").write_bytes(contents)
+    assert adapter.collect() is None
+    warning = adapter.bb.warn.call_args.args[0]
+    assert "kernel-uncompiled.json" in warning and "leaving CVE assessments unchanged" in warning
+    adapter.reader.assert_not_called()
+
+
+@pytest.mark.parametrize("field,value", [
+    ("version", "6.6.2"), ("version", None), ("protected_ids", "CVE-2026-1234"),
+    ("protected_ids", [None]), ("protected_ids", ["invalid"]),
+    ("uncompiled_sources", "drivers/absent.c"), ("uncompiled_sources", [None]),
+    ("uncompiled_sources", ["drivers/absent.c", "../bad.c"]),
+    ("uncompiled_sources", ["/absolute.c"]), ("uncompiled_sources", ["header.h"]),
+])
+def test_invalid_kernel_cache_rejected_as_a_whole(tmp_path, field, value):
+    path = tmp_path / "kernel-uncompiled.json"
+    facts = {"version": "6.6.1", "protected_ids": [], "uncompiled_sources": ["drivers/absent.c"]}
+    facts[field] = value
+    path.write_text(json.dumps(facts))
+    with pytest.raises(ValueError):
+        read_kernel_cve_facts(path, "6.6.1")
+
+
+def test_enabling_driver_removes_it_from_uncompiled_sources(kernel):
+    driver = "drivers/absent.c"
+    compiled = {str(kernel.source / "drivers/present.c")}
+    assert driver in uncompiled_c_files(compiled, kernel.mapper)
+    compiled.add(str(kernel.source / driver))
+    assert driver not in uncompiled_c_files(compiled, kernel.mapper)
 
 
 @pytest.mark.parametrize("setting,value,config,diagnostic", [
