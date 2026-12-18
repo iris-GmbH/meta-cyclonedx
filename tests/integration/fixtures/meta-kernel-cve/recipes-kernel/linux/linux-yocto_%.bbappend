@@ -6,9 +6,9 @@ SRC_URI += "file://kernel-cve.cfg file://kernel-cve-fixture.patch"
 CVE_STATUS[CVE-2099-0007] = "unpatched: synthetic acceptance case"
 CVE_STATUS[CVE-2099-0009] = "ignored: synthetic acceptance decision"
 
-# This evidence travels with the real kernel's CycloneDX sstate output. It
-# records packaging facts without using the filter's path-matching helpers.
-python do_populate_cyclonedx:append() {
+# Capture independent packaging evidence before the trees can disappear.
+PACKAGEFUNCS += "kernel_cve_test_evidence"
+python kernel_cve_test_evidence() {
     import json
     import oe.package
     from pathlib import Path
@@ -22,7 +22,6 @@ python do_populate_cyclonedx:append() {
         return any(src == path or src.endswith('/' + path)
                    for sources in source_lists for src in sources)
     config = Path(d.getVar('B'), '.config').read_text().splitlines()
-    taskdeps = d.getVar('BB_TASKDEPDATA', False) or {}
     evidence = {
         'debug_info': 'CONFIG_DEBUG_INFO=y' in config,
         'dummy_module': 'CONFIG_DUMMY=m' in config,
@@ -32,8 +31,20 @@ python do_populate_cyclonedx:append() {
         'dummy_source_present': mentions(dummy, 'drivers/net/dummy.c'),
         'fixture_sources_exist': all(Path(d.getVar('S'), 'drivers/cyclonedx-test', name).is_file()
                                      for name in ('absent.c', 'absent.h', 'absent.S')),
-        'database_in_graph': any(dep[0] == 'sbom-cve-check-update-cvelist-native' for dep in taskdeps.values()),
     }
+    Path(d.getVar('PKGDESTWORK'), 'kernel-cve-evidence.json').write_text(json.dumps(evidence))
+}
+
+# Force a CycloneDX cache miss independently of the packaging signature.
+do_populate_cyclonedx[vardeps] += "KERNEL_CVE_TEST_FRAGMENT"
+python do_populate_cyclonedx:append() {
+    import json
+    from pathlib import Path
+
+    evidence = json.loads(Path(d.getVar('PKGDESTWORK'), 'kernel-cve-evidence.json').read_text())
+    taskdeps = d.getVar('BB_TASKDEPDATA', False) or {}
+    evidence['database_in_graph'] = any(dep[0] == 'sbom-cve-check-update-cvelist-native'
+                                        for dep in taskdeps.values())
     Path(d.getVar('CYCLONEDX_PNDATA_WORKDIR'), 'linux-yocto.kernel-cve-evidence.json').write_text(json.dumps(evidence))
 }
 do_populate_cyclonedx[vardepsexclude] += "BB_TASKDEPDATA"

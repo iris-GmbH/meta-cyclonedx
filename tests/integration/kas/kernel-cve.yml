@@ -10,14 +10,13 @@ repos:
     path: tests/integration/fixtures/meta-kernel-cve
 
 env:
+  KERNEL_CVE_TEST_FRAGMENT: "default"
   CYCLONEDX_VEX_ADD_KERNEL_CVE: "1"
   KERNEL_CVE_TEST_DB_REVISION: "0000000000000000000000000000000000000001"
 
 local_conf_header:
   kernel-cve-tests: |
+    # Both build directories need the same task hash mappings.
+    BB_HASHSERVE_DB_DIR = "${SSTATE_DIR}"
     PREFERRED_PROVIDER_virtual/kernel = "linux-yocto"
     CORE_IMAGE_EXTRA_INSTALL += "kernel-module-dummy"
-    # The matcher needs the configured build and source trees. On a clean
-    # workspace, exercise real packaging instead of restored kernel outputs.
-    RM_WORK_EXCLUDE += "linux-yocto"
-    SSTATE_SKIP_CREATION:pn-linux-yocto = "1"
