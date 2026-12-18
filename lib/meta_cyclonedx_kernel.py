@@ -141,6 +141,24 @@ def kernel_source_snapshot(paths):
     return digest.hexdigest(), candidates
 
 
+def read_kernel_cve_facts(path, version):
+    """Reject the entire cache entry if any part of the evidence is invalid."""
+    facts = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(facts, dict) or set(facts) != {"version", "protected_ids", "uncompiled_sources"}:
+        raise ValueError("unexpected kernel evidence format")
+    if not isinstance(version, str) or not version or facts["version"] != version:
+        raise ValueError("kernel version does not match CVE_VERSION")
+    ids = facts["protected_ids"]
+    if not isinstance(ids, list) or not all(isinstance(item, str) and re.fullmatch(r"CVE-\d{4}-\d{4,}", item)
+                                            for item in ids):
+        raise ValueError("invalid protected_ids")
+    files = facts["uncompiled_sources"]
+    if not isinstance(files, list) or not all(exact_relative_path(item) and item.endswith(".c")
+                                              for item in files):
+        raise ValueError("invalid uncompiled_sources")
+    return facts
+
+
 def compiled_source_paths(compiled_sources, paths, log):
     """Resolve debug paths while the kernel recipe's sysroots are available."""
     prefix = "CYCLONEDX_VEX_ADD_KERNEL_CVE: "
