@@ -5,7 +5,6 @@ DWARF source lists are evidence, not a complete inventory. Only exact C files
 with a unique existing source/build mapping may cause automatic exclusions.
 """
 
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -111,36 +110,6 @@ class SourcePaths:
         return next(iter(matches)) if len(matches) == 1 else None
 
 
-def kernel_source_snapshot(paths):
-    """Identify the retained trees and collect candidate paths for assessment."""
-    def walk_error(error):
-        raise error
-
-    digest = hashlib.sha256()
-    candidates = set()
-    for root in paths.roots:
-        info = os.stat(root)
-        digest.update(os.fsencode(repr((root, info.st_dev, info.st_ino))))
-        for directory, subdirs, filenames in os.walk(root, onerror=walk_error):
-            subdirs[:] = sorted(name for name in subdirs if name != ".git")
-            for name in sorted(filenames):
-                if not name.endswith((".c", ".h")) and name != ".config":
-                    continue
-                path = os.path.join(directory, name)
-                try:
-                    info = os.stat(path)
-                except FileNotFoundError:
-                    if os.path.islink(path):
-                        continue
-                    raise
-                # ctime detects local edits even if the original mtime is restored.
-                digest.update(os.fsencode(repr((path, os.path.realpath(path), info.st_dev,
-                                               info.st_ino, info.st_size, info.st_ctime_ns))))
-                if name.endswith(".c"):
-                    candidates.add(os.path.relpath(path, root))
-    return digest.hexdigest(), candidates
-
-
 def read_kernel_cve_facts(path, version):
     """Reject the entire cache entry if any part of the evidence is invalid."""
     facts = json.loads(Path(path).read_text(encoding="utf-8"))
@@ -175,8 +144,20 @@ def compiled_source_paths(compiled_sources, paths, log):
     return compiled
 
 
-def uncompiled_c_files(compiled, paths, candidates):
-    """Find unambiguous uncompiled C paths in the retained kernel trees."""
+def uncompiled_c_files(compiled, paths):
+    """Resolve candidate paths while both kernel trees are available."""
+    def walk_error(error):
+        raise error
+
+    candidates = set()
+    for root in paths.roots:
+        for directory, subdirs, filenames in os.walk(root, onerror=walk_error):
+            if ".git" in subdirs:
+                subdirs.remove(".git")
+            for name in filenames:
+                if name.endswith(".c"):
+                    candidates.add(os.path.relpath(os.path.join(directory, name), root))
+
     uncompiled = []
     for path in sorted(candidates):
         mapped = paths.affected(path)
