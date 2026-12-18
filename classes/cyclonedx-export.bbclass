@@ -285,7 +285,9 @@ def load_kernel_cve_module(name, path):
     spec.loader.exec_module(module)
     return module
 
-def kernel_compilation_evidence(d):
+python package_kernel_uncompiled() {
+    from oe.cve_check import get_patched_cves
+
     problem = kernel_cve_filter_prerequisite_error(d)
     if problem:
         bb.warn('CYCLONEDX_VEX_ADD_KERNEL_CVE: %s; leaving CVE assessments unchanged' % problem)
@@ -302,26 +304,18 @@ def kernel_compilation_evidence(d):
         compiled = kernel_filter.compiled_source_paths(get_kernel_compiled_sources(d), mapper, _cyclonedx_log)
         if not compiled:
             return
-        fingerprint, candidates = kernel_filter.kernel_source_snapshot(mapper)
-        return kernel_filter, mapper, compiled, fingerprint, candidates
+        uncompiled = kernel_filter.uncompiled_c_files(compiled, mapper)
     except (OSError, ValueError) as error:
         bb.warn('CYCLONEDX_VEX_ADD_KERNEL_CVE: %s; leaving CVE assessments unchanged' % error)
         return
 
-python package_kernel_uncompiled() {
-    from oe.cve_check import get_patched_cves
-
-    evidence = kernel_compilation_evidence(d)
-    if not evidence:
-        return
-    kernel_filter, mapper, compiled, _, candidates = evidence
     renderer = _cyclonedx_renderer(d)
     # Patch files may be unavailable when only do_package is restored.
     ids = set(get_patched_cves(d)) | set(d.getVarFlags('CVE_STATUS') or {})
     write_json(os.path.join(d.getVar('PKGDESTWORK'), 'kernel-uncompiled.json'), {
         "version": d.getVar('CVE_VERSION'),
         "protected_ids": sorted({renderer.normalize_cve_id(cve_id) for cve_id in ids}),
-        "uncompiled_sources": kernel_filter.uncompiled_c_files(compiled, mapper, candidates),
+        "uncompiled_sources": uncompiled,
     })
 }
 
