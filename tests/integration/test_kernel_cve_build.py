@@ -8,6 +8,8 @@ without fetching the full CVEProject repository or mocking source collection.
 """
 
 import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 import pytest
@@ -31,18 +33,32 @@ VEX_LINK = "current.cyclonedx.vex.json"
 
 
 @pytest.fixture(scope="module")
-def kernel_cve_runs(container_runtime):
+def fresh_build_dir():
+    # Keep downloads and sstate, with no stamps or workdirs from the first build.
+    kas_env.WORKSPACE.mkdir(exist_ok=True)
+    with TemporaryDirectory(prefix="kernel-restore-", dir=kas_env.build_dir().parent) as directory:
+        yield Path(directory)
+
+
+@pytest.fixture(scope="module")
+def kernel_cve_runs(container_runtime, fresh_build_dir):
     recorder = KasRunRecorder(container_runtime)
     results = {}
     for name, enabled, revision in (
         ("disabled", "0", REVISION_ONE),
         ("enabled", "1", REVISION_ONE),
+        ("restored", "1", REVISION_ONE),
+        ("partial", "1", REVISION_ONE),
         ("updated", "1", REVISION_TWO),
         ("disabled-again", "0", REVISION_ONE),
     ):
+        fresh = name in ("restored", "partial", "updated")
+        fragment = fresh_build_dir.name if name in ("partial", "updated") else "default"
         record = recorder.invoke(
             "kernel-cve-" + name, config=CONFIG,
+            build_dir=fresh_build_dir if fresh else None,
             extra_env={"CYCLONEDX_VEX_ADD_KERNEL_CVE": enabled,
+                       "KERNEL_CVE_TEST_FRAGMENT": fragment,
                        "KERNEL_CVE_TEST_DB_REVISION": revision},
         )
         capture = kas_env.WORKSPACE / "kernel-cve-evidence" / name
@@ -139,8 +155,30 @@ def test_filtering_leaves_image_sbom_unchanged(kernel_cve_runs):
         assert document_compare.first_difference(sboms[0], sbom) is None
 
 
+def test_fresh_build_restores_kernel_and_recreates_fragment_from_packaging(kernel_cve_runs):
+    restored, partial = kernel_cve_runs["restored"], kernel_cve_runs["partial"]
+    expected = statements(kernel_cve_runs["enabled"].documents.vex)
+    for run in (restored, partial):
+        assert statements(run.documents.vex).keys() == expected.keys()
+        assert statements(run.documents.vex)[EXCLUDED]["analysis"] == expected[EXCLUDED]["analysis"]
+        assert not any("/linux-yocto_" in task and task.endswith((":do_compile", ":do_package"))
+                       for task in run.record.reran_tasks), run.record.output_tail
+
+    restores = kas_env.setscene_restored_tasks(restored.record.log)
+    assert any("/linux-yocto_" in task and task.endswith(":do_populate_cyclonedx")
+               for task in restores), restored.record.output_tail
+    restores |= kas_env.setscene_restored_tasks(partial.record.log)
+    assert any("/linux-yocto_" in task and task.endswith(":do_package")
+               for task in restores), partial.record.output_tail
+    assert any("/linux-yocto_" in task and task.endswith(":do_populate_cyclonedx")
+               for task in partial.record.reran_tasks), partial.record.output_tail
+    tmp = partial.record.build.build_dir / "tmp"
+    assert not list(tmp.glob("work/*/linux-yocto/*/build/.config"))
+    assert not list(tmp.glob("work-shared/*/kernel-source/init/main.c"))
+
+
 def test_database_revision_refreshes_both_vex_files_without_rebuilding_kernel_or_images(kernel_cve_runs):
-    before, after = kernel_cve_runs["enabled"], kernel_cve_runs["updated"]
+    before, after = kernel_cve_runs["partial"], kernel_cve_runs["updated"]
     assert ADDED not in statements(before.documents.vex)
     assert set(statements(after.documents.vex)) == {EXCLUDED, PATCHED, IGNORED, ADDED}
     assert ADDED in statements(after.child_vex)
