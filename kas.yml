@@ -166,8 +166,3 @@ local_conf_header:
     # (exit 137) on an 8 GB box. Per-recipe overrides ride the
     # `pn-${PN}` token in OVERRIDES.
     PARALLEL_MAKE:pn-llvm = "-j 2"
-
-    # linux-yocto's kernel build OOM-killed cross-gcc (3.5 GB RSS, the
-    # vmlinux stage) at full parallelism on the same 8 GB box: its
-    # compile and link steps are far heavier per step than userland's.
-    PARALLEL_MAKE:pn-linux-yocto = "-j 2"
