@@ -405,6 +405,10 @@ This can reduce Dependency-Track findings for code excluded by your kernel
 configuration. The SBOM remains unchanged, and explicit `CVE_STATUS` decisions
 take precedence.
 
+**Header file limitation:** If a CVE lists a header (`.h`) as affected,
+the filter leaves the CVE unchanged, even for a disabled driver. DWARF can
+omit a header even when the kernel uses it.
+
 Enable it in your distro configuration or `local.conf`:
 
 ```bitbake
