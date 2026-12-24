@@ -283,7 +283,11 @@ def test_checked_vex_publishes_kernel_assessments(tmp_path, scanner, spdx3):
     write_json = namespace["write_json"]
     write_json(imagedata / "bom.json", {
         "serialNumber": "urn:uuid:aaaa0000-0000-4000-8000-000000000000",
-        "components": [{"bom-ref": "kernel", "purl": "pkg:yocto/linux-yocto@7.2.8"}],
+        "components": [
+            {"bom-ref": "kernel", "purl": "pkg:yocto/linux-yocto@7.2.8"},
+            {"bom-ref": "kernel-alias", "purl": "pkg:yocto/linux-yocto@7.2.8"},
+            {"bom-ref": "other", "purl": "pkg:yocto/linux-yocto-tools@7.2.8"},
+        ],
     })
     write_json(imagedata / "vex.json", {"vulnerabilities": []})
     write_json(imagedata / "kernel-cve.json", {"linux-yocto": {}})
@@ -312,6 +316,10 @@ def test_checked_vex_publishes_kernel_assessments(tmp_path, scanner, spdx3):
     if scanner:
         expected[scanner_cve] = "resolved"
     assert {cve: v["analysis"]["state"] for cve, v in statements.items()} == expected
+    assert statements[kernel_cve]["affects"] == [
+        {"ref": "urn:cdx:aaaa0000-0000-4000-8000-000000000000/1#kernel"},
+        {"ref": "urn:cdx:aaaa0000-0000-4000-8000-000000000000/1#kernel-alias"},
+    ]
     assert statements[kernel_cve].get("ratings") == (
         [{"score": 7.5, "method": "CVSSv3"}] if spdx3 else None)
 
