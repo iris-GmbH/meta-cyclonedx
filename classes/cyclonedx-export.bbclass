@@ -1561,8 +1561,11 @@ python do_cyclonedx_sbom_cve_check() {
         kernels = read_json(os.path.join(imagedata_dir, "kernel-cve.json"))
         if len(kernels) == 1:
             kernel_pn, facts = next(iter(kernels.items()))
+            kernel_refs = (component["bom-ref"] for component in sbom.get("components", [])
+                           if component.get("purl", "").startswith("pkg:yocto/")
+                           and component["purl"].split("/")[-1].split("@")[0] == kernel_pn)
             added = renderer.merge_kernel_cves(
-                sbom, vex, kernel_pn, cyclonedx_kernel_not_affected(d, facts), log=_cyclonedx_log)
+                sbom, vex, kernel_refs, cyclonedx_kernel_not_affected(d, facts), log=_cyclonedx_log)
             bb.note(f"Added {added} not_affected kernel CVE statements to the CycloneDX VEX")
         elif kernels:
             bb.warn("CYCLONEDX_VEX_ADD_KERNEL_CVE: multiple kernel providers in the image; leaving CVE assessments unchanged")
