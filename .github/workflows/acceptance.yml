@@ -49,14 +49,18 @@ concurrency:
 
 jobs:
   acceptance:
-    name: R1-R5 and kernel CVE acceptance
+    name: R1-R5 and kernel CVE acceptance (attempt 1)
     # Inert until the repository opts in via its runner configuration.
     if: ${{ vars.ACCEPTANCE_RUNNER_LABELS != '' }}
     runs-on: ${{ fromJSON(vars.ACCEPTANCE_RUNNER_LABELS) }}
     timeout-minutes: 480
-    env:
+    # A separate verdict job reports failures after infrastructure retries.
+    continue-on-error: true
+    outputs:
+      result: ${{ steps.result.outputs.result }}
+    env: &acceptance_env
       KAS_CONTAINER_ENGINE: none
-    steps:
+    steps: &acceptance_steps
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref || github.ref }}
@@ -72,7 +76,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: deployed-documents
+          name: deployed-documents-${{ github.job }}-${{ github.run_attempt }}
           path: |
             .integration/build/tmp/deploy/images/**/*.cyclonedx.bom.json
             .integration/build/tmp/deploy/images/**/*.cyclonedx.vex.json
@@ -82,7 +86,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: comparison-summary
+          name: comparison-summary-${{ github.job }}-${{ github.run_attempt }}
           path: comparison-summary.xml
           retention-days: 14
       - name: Upload the build-log tail
@@ -92,6 +96,66 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: build-log-tail
+          name: build-log-tail-${{ github.job }}-${{ github.run_attempt }}
           path: build-log-tail.txt
           retention-days: 14
+      # A lost runner cannot publish this output. A completed failing test
+      # does publish "failure", so it is never retried as infrastructure.
+      - name: Record attempt result
+        id: result
+        if: always()
+        env:
+          RESULT: ${{ job.status }}
+        run: echo "result=$RESULT" >> "$GITHUB_OUTPUT"
+
+  acceptance_retry_1:
+    name: R1-R5 and kernel CVE acceptance (attempt 2)
+    needs: acceptance
+    if: ${{ always() && !cancelled() && vars.ACCEPTANCE_RUNNER_LABELS != '' && needs.acceptance.result != 'skipped' && needs.acceptance.outputs.result == '' }}
+    runs-on: ${{ fromJSON(vars.ACCEPTANCE_RUNNER_LABELS) }}
+    timeout-minutes: 480
+    continue-on-error: true
+    outputs:
+      result: ${{ steps.result.outputs.result }}
+    env: *acceptance_env
+    steps: *acceptance_steps
+
+  acceptance_retry_2:
+    name: R1-R5 and kernel CVE acceptance (attempt 3)
+    needs: acceptance_retry_1
+    if: ${{ always() && !cancelled() && vars.ACCEPTANCE_RUNNER_LABELS != '' && needs.acceptance_retry_1.result != 'skipped' && needs.acceptance_retry_1.outputs.result == '' }}
+    runs-on: ${{ fromJSON(vars.ACCEPTANCE_RUNNER_LABELS) }}
+    timeout-minutes: 480
+    continue-on-error: true
+    outputs:
+      result: ${{ steps.result.outputs.result }}
+    env: *acceptance_env
+    steps: *acceptance_steps
+
+  verdict:
+    name: Acceptance verdict
+    needs: [acceptance, acceptance_retry_1, acceptance_retry_2]
+    if: ${{ always() && !cancelled() && vars.ACCEPTANCE_RUNNER_LABELS != '' }}
+    runs-on: ubuntu-latest
+    env:
+      FIRST_RESULT: ${{ needs.acceptance.outputs.result }}
+      SECOND_JOB: ${{ needs.acceptance_retry_1.result }}
+      SECOND_RESULT: ${{ needs.acceptance_retry_1.outputs.result }}
+      THIRD_JOB: ${{ needs.acceptance_retry_2.result }}
+      THIRD_RESULT: ${{ needs.acceptance_retry_2.outputs.result }}
+    steps:
+      - name: Report final attempt
+        shell: bash
+        run: |
+          if [[ "$THIRD_JOB" != "skipped" ]]; then
+            result="$THIRD_RESULT"
+          elif [[ "$SECOND_JOB" != "skipped" ]]; then
+            result="$SECOND_RESULT"
+          else
+            result="$FIRST_RESULT"
+          fi
+          if [[ "$result" != "success" ]]; then
+            echo "::error::Acceptance failed or the runner was lost (result: ${result:-missing})."
+            exit 1
+          fi
+          echo "Acceptance passed."
