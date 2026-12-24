@@ -13,15 +13,16 @@ def kernel_sbom():
         pkg("linux_kernel", "6.12.1", "ref-k1",
             purl="pkg:yocto/core/linux-yocto@6.12.1"),
         pkg("linux", "6.12.1", "ref-k2", cpe="cpe:2.3:*:linux:linux:6.12.1:*:*:*:*:*:*:*",
-            purl="pkg:yocto/core/linux-yocto@6.12.1"),
+            purl="pkg:generic/linux@6.12.1"),
         pkg("openssl", "3.2", "ref-o"),
     ], dependencies=[])
 
 
 def test_statements_affect_every_kernel_component():
     vex = {"vulnerabilities": []}
+    refs = (ref for ref in ("ref-k2", "ref-k1", "ref-k2"))
     added = meta_cyclonedx.merge_kernel_cves(
-        kernel_sbom(), vex, "linux-yocto", {"CVE-2024-1": "file never compiled"})
+        kernel_sbom(), vex, refs, {"CVE-2024-1": "file never compiled"})
 
     assert added == 1
     statement = vex["vulnerabilities"][0]
@@ -40,7 +41,7 @@ def test_pairs_the_vex_already_covers_are_skipped():
         "affects": [{"ref": PREFIX + "ref-k1"}],
     }]}
     added = meta_cyclonedx.merge_kernel_cves(
-        kernel_sbom(), vex, "linux-yocto",
+        kernel_sbom(), vex, ["ref-k1", "ref-k2"],
         {"CVE-2024-1": "not compiled", "CVE-2024-2": "not compiled"})
 
     assert added == 2
@@ -55,9 +56,9 @@ def test_nothing_is_added_without_a_kernel_component():
     vex = {"vulnerabilities": []}
     messages = []
     added = meta_cyclonedx.merge_kernel_cves(
-        kernel_sbom(), vex, "linux-other", {"CVE-2024-1": "not compiled"},
+        kernel_sbom(), vex, (), {"CVE-2024-1": "not compiled"},
         log=lambda level, message: messages.append(message))
 
     assert added == 0
     assert vex["vulnerabilities"] == []
-    assert messages == ["No SBOM component for the kernel recipe linux-other"]
+    assert messages == ["No SBOM components for the kernel CVE assessment"]
