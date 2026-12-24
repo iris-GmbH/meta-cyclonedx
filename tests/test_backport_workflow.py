@@ -392,7 +392,7 @@ def test_failing_checks_are_not_published(tmp_path):
 
 
 def test_permission_denied_push_keeps_local_work_and_other_targets(tmp_path):
-    sb = Sandbox(tmp_path / "sb")
+    sb = Sandbox(tmp_path / "sandbox with spaces")
     sha = sb.add_dev_commit()
     short = sha[:7]
     sb.deny_push_to_matching("refs/heads/backport/*-scarthgap")
@@ -420,6 +420,32 @@ def test_permission_denied_push_keeps_local_work_and_other_targets(tmp_path):
     assert f"backport/{short}-wrynose" in remote
     created = [c for c in sb.gh_calls() if c[:2] == ["pr", "create"]]
     assert all(c[c.index("--base") + 1] != "scarthgap" for c in created)
+
+    # The command works outside the checkout, even if the local branch moves.
+    command = scarthgap["push"]["manual_command"]
+    (sb.upstream / "hooks" / "pre-receive").unlink()
+    sb._asserted(sb._git("update-ref", f"refs/heads/{branch}", sha, cwd=sb.clone))
+    manual = sb._run(["sh", "-c", command], cwd=sb.root)
+    assert manual.returncode == 0, manual.stderr
+    assert sb.remote_head(branch) == scarthgap["commit"]
+
+
+def test_manual_push_refuses_to_advance_an_existing_remote_branch(tmp_path):
+    sb = Sandbox(tmp_path / "sandbox with spaces", releases=("scarthgap",))
+    sha = sb.add_dev_commit()
+    branch = f"backport/{sha[:7]}-scarthgap"
+    sb.deny_push_to_matching(f"refs/heads/{branch}")
+    result = sb.run("run", "--source", sha, "--target", "scarthgap")
+    target = result.report["targets"][0]
+    assert target["push"]["result"] == "permission-denied"
+
+    (sb.upstream / "hooks" / "pre-receive").unlink()
+    existing = sb.rev_parse("main")
+    sb._asserted(sb._git("push", "origin", f"{existing}:refs/heads/{branch}",
+                         cwd=sb.clone))
+    manual = sb._run(["sh", "-c", target["push"]["manual_command"]], cwd=sb.root)
+    assert manual.returncode != 0
+    assert sb.remote_head(branch) == existing
 
 
 # --- the phases compose, and publishing publishes what was verified ----------------
