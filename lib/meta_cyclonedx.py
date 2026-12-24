@@ -715,10 +715,9 @@ def merge_kernel_cves(sbom, vex, kernel_refs, not_affected, log=None):
     Add not_affected statements for kernel CVEs whose affected files were
     never compiled to the VEX of a rendered SBOM.
 
-    kernel_refs is an iterable of kernel component bom-refs from the final
-    SBOM; not_affected maps CVE ids to their detail text. Pairs the VEX already
-    covers are skipped. The VEX is modified in place; returns the number of
-    added statements.
+    kernel_refs is an iterable of final SBOM component bom-refs; not_affected
+    maps CVE ids to their detail text. Pairs the VEX already covers are skipped.
+    The VEX is modified in place; returns the number of added statements.
     """
     refs = sorted(set(kernel_refs))
     if not refs:
