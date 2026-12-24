@@ -252,7 +252,13 @@ every repository difference lives in configuration.
   mirror-miss build is a slow success, not a false red. The session
   starts cold (fresh runner Pod, reuse only from the published
   autobuilder sstate mirror); within one session the R2/R4
-  re-invocations are warm as on a maintainer machine.
+  re-invocations are warm as on a maintainer machine. If a runner is
+  lost before reporting its result, acceptance retries on a fresh runner
+  up to twice. Completed test failures are not retried. Artifact names
+  include the attempt's job ID and workflow run attempt. The final
+  acceptance verdict fails if all attempts lose their runner. To manually
+  retry a failed acceptance run, re-run all jobs: re-running failed jobs
+  alone only re-runs the verdict.
 
 The runners are maintainer-provided and self-managed; this project's
 instance is autoscaling Kubernetes jobs (actions-runner-controller scale
