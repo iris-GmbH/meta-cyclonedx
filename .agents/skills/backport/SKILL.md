@@ -324,8 +324,11 @@ report and relay it; never re-implement its git steps by hand.
    honest reason each item is absent. A release that was assessed gets
    its obstacle, effort, risks, burden and recommendation, plus the
    decision that was given for it. A permission-denied push or PR is
-   non-fatal: the local branch and commit are kept and must be
-   mentioned so the user can push/open the PR themselves.
+   non-fatal: the local branch and commit are kept. For a denied push,
+   relay `push.manual_command` verbatim: it pushes the verified commit to
+   the chosen remote with a create-only lease and works without checking
+   out the branch. For a denied PR, report that the branch was pushed but
+   the user must open the PR.
 
 ## Flags that carry a decision, never a guess
 
