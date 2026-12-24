@@ -2987,15 +2987,16 @@ class Backport:
                        if target["commit"] else
                        f"refs/heads/{branch}:refs/heads/{branch}")
             lease = f"--force-with-lease=refs/heads/{branch}:"
-            push = self.git("push", "--porcelain", lease,
-                            self.origin_url, refspec)
+            push_url = self.origin_url
+            push = self.git("push", "--porcelain", lease, push_url, refspec)
             pushed = (push.returncode == 0
                       and "[new branch]" in (push.stdout or ""))
             if not pushed:
                 alt = https_fallback_url(self.origin_url)
                 if alt and any(m in push.stderr.lower()
                                for m in FETCH_AUTH_MARKERS):
-                    push = self.git("push", "--porcelain", lease, alt,
+                    push_url = alt
+                    push = self.git("push", "--porcelain", lease, push_url,
                                     refspec)
                     pushed = (push.returncode == 0
                               and "[new branch]" in (push.stdout or ""))
@@ -3031,6 +3032,11 @@ class Backport:
                 target["push"]["result"] = (
                     "permission-denied" if denied else "failed")
                 target["push"]["detail"] = detail
+                if denied:
+                    target["push"]["manual_command"] = shlex.join([
+                        "git", "-C", str(self.repo), "push", "--porcelain",
+                        lease, push_url, refspec,
+                    ])
                 target["outcome"] = "push-failed"
                 target["reason"] = (
                     "the local backport branch is kept; pushing it was "
